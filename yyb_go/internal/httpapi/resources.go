@@ -5,26 +5,26 @@ import (
 	"path/filepath"
 )
 
+// resources describes the runtime data directory. HTML templates are embedded
+// in the binary (yyb_go/resource) and intentionally not part of this layout.
 type resources struct {
-	Root      string
-	DB        string
-	Avatars   string
-	QR        string
-	Templates string
-	Static    string
+	Root    string
+	DB      string
+	Avatars string
+	QR      string
 }
 
 func ensureResources(root string) (resources, error) {
 	res := resources{
-		Root:      root,
-		DB:        filepath.Join(root, "db"),
-		Avatars:   filepath.Join(root, "avatars"),
-		QR:        filepath.Join(root, "qr"),
-		Templates: filepath.Join(root, "templates"),
-		Static:    filepath.Join(root, "static"),
+		Root:    root,
+		DB:      filepath.Join(root, "db"),
+		Avatars: filepath.Join(root, "avatars"),
+		QR:      filepath.Join(root, "qr"),
 	}
-	for _, p := range []string{res.DB, res.Avatars, res.QR, res.Templates, filepath.Join(res.Static, "css"), filepath.Join(res.Static, "js")} {
-		if err := os.MkdirAll(p, 0o755); err != nil {
+	// Runtime data holds credentials and session images: keep directories
+	// private to the service user.
+	for _, p := range []string{res.DB, res.Avatars, res.QR} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
 			return res, err
 		}
 	}

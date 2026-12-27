@@ -1,5 +1,8 @@
 package httpapi
 
+// openAPISpec is the rendered OpenAPI document served at /openapi.json.
+var openAPISpec = newOpenAPISpec()
+
 func newOpenAPISpec() map[string]any {
 	return map[string]any{
 		"openapi": "3.0.3",
@@ -101,7 +104,7 @@ func newOpenAPISpec() map[string]any {
 			"/accounts/refresh": map[string]any{
 				"post": openAPIOperation(
 					[]string{"accounts"},
-					"刷新账号存活状态",
+					"刷新账号存活状态（批量默认跳过 expired，可传 force=true 强制重试）",
 					nil,
 					jsonOptionalRequestBody(refSchema("AccountRefRequest")),
 					defaulted(map[string]any{
@@ -112,7 +115,7 @@ func newOpenAPISpec() map[string]any {
 			"/accounts/resync": map[string]any{
 				"post": openAPIOperation(
 					[]string{"accounts"},
-					"重新同步账号资料",
+					"重新同步账号资料（批量返回 updated 与 errors）",
 					nil,
 					jsonOptionalRequestBody(refSchema("AccountRefRequest")),
 					defaulted(map[string]any{
@@ -219,7 +222,8 @@ func newOpenAPISpec() map[string]any {
 					"openid":  map[string]any{"type": "string"},
 				}),
 				"AccountRefRequest": objectSchema(nil, map[string]any{
-					"ref": map[string]any{"type": "string", "description": "账号 ID、UIN 或 openid。支持批量操作的接口不传时表示全部账号。"},
+					"ref":   map[string]any{"type": "string", "description": "账号 ID、UIN 或 openid。支持批量操作的接口不传时表示全部账号。"},
+					"force": map[string]any{"type": "boolean", "description": "仅 /accounts/refresh 批量时有效：为 true 时连已标记 expired 的账号也尝试刷新（默认跳过，等待重新扫码）。"},
 				}),
 				"RefreshResponse": oneOfSchema(
 					refSchema("RefreshResult"),
@@ -227,8 +231,17 @@ func newOpenAPISpec() map[string]any {
 				),
 				"ResyncResponse": oneOfSchema(
 					refSchema("AccountPublic"),
-					arraySchema(refSchema("AccountPublic")),
+					refSchema("ResyncBatchResponse"),
 				),
+				"ResyncBatchResponse": objectSchema([]string{"updated", "errors"}, map[string]any{
+					"updated": arraySchema(refSchema("AccountPublic")),
+					"errors":  arraySchema(refSchema("ResyncError")),
+				}),
+				"ResyncError": objectSchema([]string{"id", "error"}, map[string]any{
+					"id":     int64Schema(),
+					"openid": map[string]any{"type": "string"},
+					"error":  map[string]any{"type": "string"},
+				}),
 				"WxappRequest": objectSchema([]string{"ref", "app_id"}, map[string]any{
 					"ref":    map[string]any{"type": "string", "description": "账号 ID、UIN 或 openid。"},
 					"app_id": map[string]any{"type": "string"},
@@ -276,10 +289,10 @@ func wxappResponses(description string) map[string]any {
 		"200": jsonResponse(description, refSchema("WxappResponse")),
 		"409": jsonErrorResponse("账号授权已失效（login_buffer 刷新被拒），需要重新扫码。"),
 		"429": map[string]any{
-			"description": "本地流量控制拒绝：同账号请求排队过长（限速）或该 AppID 连续取码失败处于冷却（熔断）。请求未发往上游，账号状态未改变。",
+			"description": "本地流量控制拒绝：同账号请求排队过长（限速）、该 AppID 连续取码失败处于冷却（熔断）或登录预算耗尽。请求未发往上游，账号状态未改变。",
 			"headers": map[string]any{
 				"Retry-After": map[string]any{
-					"description": "建议退避的秒数。",
+					"description": "建议退避的秒数（按剩余冷却/排队等待/预算窗口计算的真实值）。",
 					"schema":      map[string]any{"type": "integer"},
 				},
 			},
@@ -290,6 +303,9 @@ func wxappResponses(description string) map[string]any {
 			},
 		},
 		"403": jsonErrorResponse("app_id 在服务端黑名单中（网站应用取码会打死授权）。"),
+		"499": jsonErrorResponse("请求被取消（通常是客户端已断开）。"),
+		"504": jsonErrorResponse("请求超时（上游调用或排队超出预算）。"),
+		"502": jsonErrorResponse("上游调用失败（含会话恢复后仍失败、空 code、协议响应解析失败）。"),
 	}
 	return responses
 }

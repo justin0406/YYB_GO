@@ -131,6 +131,31 @@ func (c *circuit) forget(accountID int64) {
 	c.recordSuccess(accountID, "")
 }
 
+// retryAfter returns how long until the (account, appID) refusal expires:
+// the longer of the account-wide and target-specific cooldowns still active.
+func (c *circuit) retryAfter(accountID int64, appID string) time.Duration {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var until time.Time
+	if t := c.accounts[accountID]; t.After(now) {
+		until = t
+	}
+	if target := c.targets[accountID][appID]; target != nil && target.coolUntil.After(until) {
+		until = target.coolUntil
+	}
+	if until.IsZero() {
+		return 0
+	}
+	return until.Sub(now)
+}
+
+// CircuitRetryAfter reports the remaining cooldown for (account, appID), or 0
+// when the circuit is not open. Used for Retry-After on local 429 refusals.
+func (p *Pool) CircuitRetryAfter(accountID int64, appID string) time.Duration {
+	return p.breaker.retryAfter(accountID, appID)
+}
+
 // CircuitForget drops all breaker state for the account (re-scan, deletion,
 // expiry — anything that invalidates what the streaks were measuring).
 func (p *Pool) CircuitForget(accountID int64) {

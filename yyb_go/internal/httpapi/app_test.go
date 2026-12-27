@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
+	embedded "yyb_go/resource"
 )
 
 func TestStoreQRImageRollsBackOnWriteError(t *testing.T) {
@@ -558,10 +560,9 @@ func TestNewAppDoesNotBlockOnInitialKeepalive(t *testing.T) {
 }
 
 func TestScanPagesEscapeAccountFields(t *testing.T) {
-	scanPath := filepath.Join("..", "..", "resource", "templates", "scan.html")
-	raw, err := os.ReadFile(scanPath)
+	raw, err := embedded.Templates.ReadFile("templates/scan.html")
 	if err != nil {
-		t.Fatalf("read %s: %v", scanPath, err)
+		t.Fatalf("read embedded scan.html: %v", err)
 	}
 	scan := string(raw)
 	for _, want := range []string{"function escapeHTML", "escapeHTML(name)", "escapeHTML(acc.openid)", "escapeHTML(acc.status)"} {
@@ -574,15 +575,46 @@ func TestScanPagesEscapeAccountFields(t *testing.T) {
 			t.Fatalf("scan.html still interpolates account fields unescaped: %q", rawInterpolation)
 		}
 	}
+	if strings.Contains(scan, "setInterval(poll") || !strings.Contains(scan, "setTimeout") {
+		t.Fatalf("scan.html must poll serially with setTimeout instead of overlapping setInterval")
+	}
+	if strings.Contains(scan, ".innerHTML = `<div>账号：<b>${name}") {
+		t.Fatalf("scan.html still builds the account box unescaped")
+	}
+}
 
-	if strings.Contains(fallbackScanHTML, ".innerHTML") {
-		t.Fatalf("fallback scan page must not build HTML by string concatenation")
+func TestEmbeddedTemplatesIgnoreStaleDiskCopy(t *testing.T) {
+	app := newTestApp(t, Config{})
+	// Simulate an upgraded container whose old data volume still carries a
+	// stale templates directory.
+	staleDir := filepath.Join(app.resources.Root, "templates")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatalf("mkdir stale templates: %v", err)
 	}
-	if !strings.Contains(fallbackScanHTML, "createElement('img')") {
-		t.Fatalf("fallback scan page must create the QR image as a DOM element")
+	if err := os.WriteFile(filepath.Join(staleDir, "scan.html"), []byte("STALE-DISK-TEMPLATE"), 0o600); err != nil {
+		t.Fatalf("write stale template: %v", err)
 	}
-	if !strings.Contains(fallbackScanHTML, "textContent='添加成功: '") {
-		t.Fatalf("fallback scan page must render account name through textContent")
+	handler := app.Handler()
+	for _, tc := range []struct{ path, want string }{
+		{"/", "YYB"},
+		{"/scan", "扫码添加账号"},
+		{"/login", "登录"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("GET %s Content-Type = %q, want text/html", tc.path, ct)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, tc.want) {
+			t.Fatalf("GET %s body does not look like the embedded template", tc.path)
+		}
+		if strings.Contains(body, "STALE-DISK-TEMPLATE") {
+			t.Fatalf("GET %s served a stale template from the data directory", tc.path)
+		}
 	}
 }
 
@@ -654,5 +686,233 @@ func TestSessionCookieSecureFollowsConfig(t *testing.T) {
 	}
 	if ck := login(t, Config{AuthUser: "admin", AuthPassword: "pw", CookieSecure: true}); !ck.Secure {
 		t.Fatal("cookie must be Secure when CookieSecure is configured")
+	}
+}
+
+func TestRefreshLivenessReusesFreshCredentials(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	now := time.Now()
+	creds := map[string]any{
+		"openid":               "openid-debounce",
+		"accesstoken":          "tok",
+		"refreshtoken":         "rt",
+		"expires_at":           now.Add(time.Hour).Unix(),
+		"refresh_refreshed_at": now.Add(-10 * time.Second).Unix(),
+	}
+	acc, err := app.db.UpsertAccount(ctx, "openid-debounce", "buffer", nil, nil, nil, nil, creds, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	paceCalls := 0
+	app.paceFn = func(context.Context, int64) error {
+		paceCalls++
+		return fmt.Errorf("%w: should not pace a debounced refresh", protocol.ErrPacingRefused)
+	}
+	if status := app.refreshLiveness(ctx, acc); status != "alive" {
+		t.Fatalf("debounced refreshLiveness() = %q, want alive", status)
+	}
+	if paceCalls != 0 {
+		t.Fatalf("debounced refresh touched pacing %d times, want 0", paceCalls)
+	}
+
+	// A stale RefreshedAt is not debounced: it proceeds to pacing (refused
+	// locally here, so no network call is made).
+	creds["refresh_refreshed_at"] = now.Add(-5 * time.Minute).Unix()
+	acc, err = app.db.UpsertAccount(ctx, "openid-debounce", "buffer", nil, nil, nil, nil, creds, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() update error = %v", err)
+	}
+	if status := app.refreshLiveness(ctx, acc); status != "unknown" {
+		t.Fatalf("non-debounced refreshLiveness() = %q, want unknown on pacing refusal", status)
+	}
+	if paceCalls != 1 {
+		t.Fatalf("non-debounced refresh paced %d times, want 1", paceCalls)
+	}
+}
+
+func TestRefreshLivenessLockWaitHonorsContext(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	acc, err := app.db.UpsertAccount(ctx, "openid-lockctx", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	sem := app.refreshLockFor(acc.ID)
+	sem <- struct{}{} // simulate another refresh holding the account lock
+	defer func() { <-sem }()
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if status := app.refreshLiveness(canceled, acc); status != "unknown" {
+		t.Fatalf("refreshLiveness() while lock held = %q, want unknown", status)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("refreshLiveness() waited %v for a held lock despite canceled ctx", elapsed)
+	}
+}
+
+func TestRefreshAllSkipsExpiredUnlessForced(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	now := time.Now()
+	creds := map[string]any{
+		"openid":               "openid-expired-batch",
+		"accesstoken":          "tok",
+		"refreshtoken":         "rt",
+		"expires_at":           now.Add(time.Hour).Unix(),
+		"refresh_refreshed_at": now.Add(-5 * time.Minute).Unix(),
+	}
+	acc, err := app.db.UpsertAccount(ctx, "openid-expired-batch", "buffer", nil, nil, nil, nil, creds, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	if err := app.db.SetAccountStatus(ctx, acc.ID, "expired"); err != nil {
+		t.Fatalf("SetAccountStatus() error = %v", err)
+	}
+	paceCalls := 0
+	app.paceFn = func(context.Context, int64) error {
+		paceCalls++
+		return fmt.Errorf("%w: refused in test", protocol.ErrPacingRefused)
+	}
+	post := func(body string) []map[string]any {
+		req := httptest.NewRequest(http.MethodPost, "/accounts/refresh", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /accounts/refresh status = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode refresh response: %v", err)
+		}
+		return env.Data
+	}
+
+	out := post("")
+	if len(out) != 1 || out[0]["status"] != "expired" {
+		t.Fatalf("batch refresh skipped/returned = %#v, want status expired", out)
+	}
+	if paceCalls != 0 {
+		t.Fatalf("default batch refresh touched expired account upstream (pace calls = %d)", paceCalls)
+	}
+
+	out = post(`{"force":true}`)
+	if len(out) != 1 || out[0]["status"] != "unknown" {
+		t.Fatalf("forced batch refresh = %#v, want upstream attempt status unknown", out)
+	}
+	if paceCalls != 1 {
+		t.Fatalf("forced batch refresh pace calls = %d, want 1", paceCalls)
+	}
+}
+
+func TestResyncAllReturnsPartialResults(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	first, err := app.db.UpsertAccount(ctx, "openid-r1", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	second, err := app.db.UpsertAccount(ctx, "openid-r2", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	app.resyncFn = func(ctx context.Context, acc *store.WechatAccount) (*store.WechatAccount, error) {
+		if acc.ID == second.ID {
+			return nil, errors.New("simulated resync failure")
+		}
+		return acc, nil
+	}
+	req := httptest.NewRequest(http.MethodPost, "/accounts/resync", nil)
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /accounts/resync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Data struct {
+			Updated []store.AccountPublic `json:"updated"`
+			Errors  []resyncFailure       `json:"errors"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode resync response: %v", err)
+	}
+	if len(env.Data.Updated) != 1 || env.Data.Updated[0].ID != first.ID {
+		t.Fatalf("updated = %#v, want only account %d", env.Data.Updated, first.ID)
+	}
+	if len(env.Data.Errors) != 1 || env.Data.Errors[0].ID != second.ID || env.Data.Errors[0].Error == "" {
+		t.Fatalf("errors = %#v, want failure for account %d", env.Data.Errors, second.ID)
+	}
+}
+
+func TestWriteWXAppErrorMapping(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	acc, err := app.db.UpsertAccount(ctx, "openid-map", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantRetry  string
+	}{
+		{"expired", accountExpiredError{openid: "x"}, http.StatusConflict, ""},
+		{"circuit", fmt.Errorf("%w: cooling", protocol.ErrCircuitOpen), http.StatusTooManyRequests, "900"},
+		{"pacing", &protocol.PacingRefusedError{AccountID: acc.ID, RetryAfter: 21 * time.Second}, http.StatusTooManyRequests, "21"},
+		{"budget", fmt.Errorf("%w: budget", protocol.ErrLoginBudgetExhausted), http.StatusTooManyRequests, "600"},
+		{"canceled", fmt.Errorf("wrapped: %w", context.Canceled), 499, ""},
+		{"deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, ""},
+		{"other", errors.New("upstream broke"), http.StatusBadGateway, ""},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		app.writeWXAppError(rec, acc, "wxapp", tc.err)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("%s: status = %d, want %d", tc.name, rec.Code, tc.wantStatus)
+		}
+		if got := rec.Header().Get("Retry-After"); got != tc.wantRetry {
+			t.Fatalf("%s: Retry-After = %q, want %q", tc.name, got, tc.wantRetry)
+		}
+		var env struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("%s: decode error envelope: %v", tc.name, err)
+		}
+		if env.Code != tc.wantStatus || env.Msg == "" {
+			t.Fatalf("%s: envelope = %#v", tc.name, env)
+		}
+	}
+
+	// Exhausted login budget reports the real remaining window, not a constant.
+	for i := 0; i < protocol.DefaultLoginBudget; i++ {
+		app.pool.AllowLogin(acc.ID)
+	}
+	rec := httptest.NewRecorder()
+	app.writeWXAppError(rec, acc, "wxapp", fmt.Errorf("%w: budget", protocol.ErrLoginBudgetExhausted))
+	secs, convErr := strconv.Atoi(rec.Header().Get("Retry-After"))
+	if convErr != nil || secs < 590 || secs > 600 {
+		t.Fatalf("exhausted budget Retry-After = %q, want remaining window near 600s", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestCheckedCodeResultRejectsEmptyCode(t *testing.T) {
+	if res, err := checkedCodeResult(map[string]any{"code": ""}, 7, "wxapp"); err == nil || res != nil {
+		t.Fatalf("empty code = (%v, %v), want error", res, err)
+	}
+	if res, err := checkedCodeResult(map[string]any{}, 7, "wxapp"); err == nil || res != nil {
+		t.Fatalf("missing code = (%v, %v), want error", res, err)
+	}
+	ok, err := checkedCodeResult(map[string]any{"code": "abc"}, 7, "wxapp")
+	if err != nil || ok["code"] != "abc" {
+		t.Fatalf("non-empty code = (%v, %v), want success", ok, err)
 	}
 }

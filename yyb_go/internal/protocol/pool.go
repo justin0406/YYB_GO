@@ -233,7 +233,8 @@ func retryableDirect(err error) bool {
 		!errors.Is(err, context.DeadlineExceeded) &&
 		!errors.Is(err, ErrAuthRejected) &&
 		!errors.Is(err, ErrStaleSession) &&
-		!errors.Is(err, ErrLoginBudgetExhausted)
+		!errors.Is(err, ErrLoginBudgetExhausted) &&
+		!errors.Is(err, ErrProtocol)
 }
 
 // runWith is run with injectable state/invalidate so the proxy fallback
@@ -265,18 +266,18 @@ func (p *Pool) runWith(
 }
 
 func (p *Pool) state(ctx context.Context, loginBuffer string, accountID int64, tcpProxy string) (WmpfSession, error) {
-	if row, err := p.db.GetSession(ctx, accountID, tcpProxy); err == nil {
-		return sessionFromBlob(row.SessionBlob)
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if st, ok, err := p.cachedSession(ctx, accountID, tcpProxy); err != nil {
 		return WmpfSession{}, err
+	} else if ok {
+		return st, nil
 	}
 	lock := p.lockFor(fmt.Sprintf("%d\x00%s", accountID, tcpProxy))
 	lock.Lock()
 	defer lock.Unlock()
-	if row, err := p.db.GetSession(ctx, accountID, tcpProxy); err == nil {
-		return sessionFromBlob(row.SessionBlob)
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if st, ok, err := p.cachedSession(ctx, accountID, tcpProxy); err != nil {
 		return WmpfSession{}, err
+	} else if ok {
+		return st, nil
 	}
 	acc, err := p.db.GetAccount(ctx, accountID)
 	if err != nil {
@@ -319,6 +320,32 @@ func (p *Pool) state(ctx context.Context, loginBuffer string, accountID int64, t
 		return WmpfSession{}, err
 	}
 	return st, nil
+}
+
+// cachedSession returns a usable cached session row. A row that fails to
+// decode is a stale cache entry, not a fatal error: log it, drop it and report
+// a miss so the caller logs in again instead of returning 502 for every request
+// until the row expires.
+func (p *Pool) cachedSession(ctx context.Context, accountID int64, tcpProxy string) (WmpfSession, bool, error) {
+	row, err := p.db.GetSession(ctx, accountID, tcpProxy)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return WmpfSession{}, false, nil
+		}
+		if errors.Is(err, store.ErrSessionCorrupt) {
+			log.Printf("pool: discard corrupt session row for account %d: %v", accountID, err)
+			_ = p.db.InvalidateSession(ctx, accountID, tcpProxy)
+			return WmpfSession{}, false, nil
+		}
+		return WmpfSession{}, false, err
+	}
+	st, derr := sessionFromBlob(row.SessionBlob)
+	if derr != nil {
+		log.Printf("pool: discard unusable session for account %d: %v", accountID, derr)
+		_ = p.db.InvalidateSession(ctx, accountID, tcpProxy)
+		return WmpfSession{}, false, nil
+	}
+	return st, true, nil
 }
 
 // lockFor returns the per-(account, proxy) login lock. Entries are never
@@ -391,16 +418,9 @@ func (p *Pool) loginViaTarget(ctx context.Context, t Target, loginBuffer string,
 	if err != nil {
 		return WmpfSession{}, err
 	}
-	if resp.Cmd != cmdManualAuth {
-		return WmpfSession{}, fmt.Errorf("%w: manualauth rejected: cmd=%d", ErrAuthRejected, resp.Cmd)
-	}
-	mar, err := parseLoginResponse(resp.Body, temp)
+	appSess, err := completeManualAuth(resp, temp)
 	if err != nil {
-		return WmpfSession{}, fmt.Errorf("%w: manualauth response: %v", ErrAuthRejected, err)
-	}
-	appSess, err := extractSession(mar)
-	if err != nil {
-		return WmpfSession{}, fmt.Errorf("%w: manualauth session: %v", ErrAuthRejected, err)
+		return WmpfSession{}, err
 	}
 	appSess.DeviceID = meta.DeviceID
 	appSess.HostAppID = meta.HostAppID
@@ -421,6 +441,26 @@ func (p *Pool) loginViaTarget(ctx context.Context, t Target, loginBuffer string,
 		TCPProxy:         tcpProxy,
 		SessDevice:       dev.SessDevice,
 	}, nil
+}
+
+// completeManualAuth turns a ManualAuth response into the session. A wrong
+// command is an explicit server-side rejection (ErrAuthRejected). Anything that
+// fails while decrypting or parsing the answer is classified as ErrProtocol
+// instead: a damaged or truncated answer says nothing about the credentials,
+// and must not trigger a forced credential refresh or an "expired" verdict.
+func completeManualAuth(resp shortlinkPacket, temp *manualAuthTemp) (AppSession, error) {
+	if resp.Cmd != cmdManualAuth {
+		return AppSession{}, fmt.Errorf("%w: manualauth rejected: cmd=%d", ErrAuthRejected, resp.Cmd)
+	}
+	mar, err := parseLoginResponse(resp.Body, temp)
+	if err != nil {
+		return AppSession{}, fmt.Errorf("%w: manualauth response: %v", ErrProtocol, err)
+	}
+	appSess, err := extractSession(mar)
+	if err != nil {
+		return AppSession{}, fmt.Errorf("%w: manualauth session: %v", ErrProtocol, err)
+	}
+	return appSess, nil
 }
 
 func (p *Pool) sendEnvelope(ctx context.Context, st WmpfSession, envelope []byte) ([]byte, []byte, error) {

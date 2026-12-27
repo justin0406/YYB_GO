@@ -66,10 +66,6 @@ func (c LoginBufferCredentials) ToMap() map[string]any {
 	}
 }
 
-func (c LoginBufferCredentials) Expired(skew time.Duration) bool {
-	return time.Now().Add(skew).Unix() >= c.ExpiresAt
-}
-
 type LoginBufferResult struct {
 	LoginBuffer string
 	Credentials LoginBufferCredentials

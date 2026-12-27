@@ -13,13 +13,14 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=builder /yyb-go /app/yyb-go
-COPY yyb_go/resource /app/resource
-RUN chown -R yyb:yyb /app
+# HTML templates are embedded in the binary; /app/data only holds runtime data
+# (SQLite database, QR images, avatars) and is safe to mount as a volume.
+RUN mkdir -p /app/data && chown -R yyb:yyb /app
 USER yyb
 
 ENV TZ=Asia/Shanghai
 EXPOSE 8000
-VOLUME ["/app/resource"]
+VOLUME ["/app/data"]
 
 ENTRYPOINT ["/app/yyb-go"]
-CMD ["-host", "0.0.0.0", "-port", "8000", "-resource-root", "/app/resource"]
+CMD ["-host", "0.0.0.0", "-port", "8000", "-resource-root", "/app/data"]

@@ -1,9 +1,14 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,5 +103,110 @@ VALUES(7, 1, 12345, '', '{"ready":true}', ?, 20, 20);
 	}
 	if ready, ok := session.SessionBlob["ready"].(bool); !ok || !ready {
 		t.Fatalf("session blob = %#v", session.SessionBlob)
+	}
+}
+
+func TestOpenConfiguresPragmasAndPrivatePermissions(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "db")
+	path := filepath.Join(dir, "yyb.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer db.Close()
+
+	if info, err := os.Stat(path); err != nil {
+		t.Fatalf("stat db: %v", err)
+	} else if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("db file mode = %o, want 600", perm)
+	}
+	if info, err := os.Stat(dir); err != nil {
+		t.Fatalf("stat db dir: %v", err)
+	} else if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("db dir mode = %o, want 700", perm)
+	}
+
+	var busyTimeout, foreignKeys, synchronous int
+	if err := db.sql.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil || busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d (err %v), want 5000", busyTimeout, err)
+	}
+	if err := db.sql.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+		t.Fatalf("foreign_keys = %d (err %v), want 1", foreignKeys, err)
+	}
+	if err := db.sql.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil || synchronous != 1 {
+		t.Fatalf("synchronous = %d (err %v), want 1 (NORMAL)", synchronous, err)
+	}
+	var journalMode string
+	if err := db.sql.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil || journalMode != "wal" {
+		t.Fatalf("journal_mode = %q (err %v), want wal", journalMode, err)
+	}
+
+	// foreign_keys=ON must actually cascade account deletion to sessions.
+	acc, err := db.UpsertAccount(ctx, "openid-fk", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	if err := db.PutSession(ctx, acc.ID, nil, map[string]any{"ready": true}, time.Now().Add(time.Hour).Unix(), ""); err != nil {
+		t.Fatalf("PutSession() error = %v", err)
+	}
+	if err := db.DeleteAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("DeleteAccount() error = %v", err)
+	}
+	if _, err := db.GetSession(ctx, acc.ID, ""); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("session not cascaded on account delete: err = %v", err)
+	}
+}
+
+func TestOpenMemoryAppliesPragmas(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:) error = %v", err)
+	}
+	defer db.Close()
+	var foreignKeys int
+	if err := db.sql.QueryRowContext(context.Background(), "PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+		t.Fatalf("memory foreign_keys = %d (err %v), want 1", foreignKeys, err)
+	}
+}
+
+func TestScanAccountLogsJSONDecodeErrors(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "yyb.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer db.Close()
+	acc, err := db.UpsertAccount(ctx, "openid-bad-json", "buffer", nil, nil, nil, nil, map[string]any{"a": 1}, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	if _, err := db.sql.ExecContext(ctx,
+		"UPDATE wechat_accounts SET user_info='{broken', credentials='{broken' WHERE id=?", acc.ID); err != nil {
+		t.Fatalf("corrupt account json: %v", err)
+	}
+
+	var buf bytes.Buffer
+	oldWriter, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(oldWriter)
+		log.SetFlags(oldFlags)
+	}()
+
+	got, err := db.GetAccount(ctx, acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount() error = %v", err)
+	}
+	if got.UserInfo != nil || got.Credentials != nil {
+		t.Fatalf("corrupt JSON must leave decoded maps nil")
+	}
+	logged := buf.String()
+	for _, want := range []string{"decode user_info", "decode credentials"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log output missing %q: %q", want, logged)
+		}
 	}
 }

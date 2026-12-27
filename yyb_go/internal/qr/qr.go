@@ -54,6 +54,7 @@ type Session struct {
 	Status        string
 	Error         string
 	mu            sync.Mutex
+	polling       bool // an upstream long poll is currently in flight
 }
 
 func (s *Session) Age() time.Duration { return time.Since(s.CreatedAt) }
@@ -73,6 +74,8 @@ type PollResult struct {
 type Client struct {
 	timeout      time.Duration
 	loginBuffers *protocol.LoginBufferClient
+	// pollBase overrides longPollBase in tests.
+	pollBase string
 }
 
 func NewClient(timeout time.Duration) *Client {
@@ -154,16 +157,46 @@ func (c *Client) FetchQRCodeImage(ctx context.Context, sess *Session) ([]byte, e
 
 func (c *Client) PollQRCode(ctx context.Context, sess *Session) (PollResult, error) {
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	if sess.LoginBuffer != "" {
+		sess.mu.Unlock()
 		return PollResult{Status: "confirmed"}, nil
 	}
 	if sess.AuthorizeCode != "" {
 		code := 405
-		return PollResult{Status: "authorized", ErrCode: &code, Code: sess.AuthorizeCode}, nil
+		result := PollResult{Status: "authorized", ErrCode: &code, Code: sess.AuthorizeCode}
+		sess.mu.Unlock()
+		return result, nil
 	}
-	u := longPollBase + "?" + url.Values{
-		"uuid": {sess.WXUUID},
+	if sess.polling {
+		// Single-flight: one upstream long poll per session at a time. A
+		// concurrent caller gets the last known status immediately instead of
+		// stacking another 35-second long poll behind the in-flight one.
+		status := sess.Status
+		if status == "" {
+			status = "pending"
+		}
+		sess.mu.Unlock()
+		return PollResult{Status: status}, nil
+	}
+	sess.polling = true
+	base := c.pollBase
+	if base == "" {
+		base = longPollBase
+	}
+	wxuuid := sess.WXUUID
+	var jar http.CookieJar
+	if sess.HTTPClient != nil {
+		jar = sess.HTTPClient.Jar
+	}
+	sess.mu.Unlock()
+	defer func() {
+		sess.mu.Lock()
+		sess.polling = false
+		sess.mu.Unlock()
+	}()
+
+	u := base + "?" + url.Values{
+		"uuid": {wxuuid},
 		"_":    {strconv.FormatInt(time.Now().UnixMilli(), 10)},
 	}.Encode()
 	reqCtx, cancel := context.WithTimeout(ctx, longPollWait+5*time.Second)
@@ -176,7 +209,7 @@ func (c *Client) PollQRCode(ctx context.Context, sess *Session) (PollResult, err
 	// The long poll blocks upstream for up to longPollWait, so it needs its own
 	// client deadline: the session client is built with the much shorter shared
 	// request timeout and would abort every poll before the server answers.
-	pollClient := &http.Client{Timeout: longPollWait + 5*time.Second, Jar: sess.HTTPClient.Jar}
+	pollClient := &http.Client{Timeout: longPollWait + 5*time.Second, Jar: jar}
 	resp, err := pollClient.Do(req)
 	if err != nil {
 		return PollResult{}, err
@@ -188,6 +221,9 @@ func (c *Client) PollQRCode(ctx context.Context, sess *Session) (PollResult, err
 	}
 	text := string(body)
 	errcode, code := parsePoll(text)
+
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
 	switch {
 	case errcode != nil && *errcode == 408:
 		sess.Status = "pending"

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -53,6 +54,11 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `
 
+// ErrSessionCorrupt marks a stored session row whose blob cannot be decoded.
+// Callers treat it as a stale cache entry (drop the row and re-login), not as
+// a storage failure.
+var ErrSessionCorrupt = errors.New("corrupt session blob")
+
 type DB struct {
 	sql *sql.DB
 }
@@ -97,13 +103,60 @@ type SessionRow struct {
 	UpdatedAt       int64
 }
 
+// sqliteDSN encodes the connection-level PRAGMAs into the DSN so every
+// connection the driver opens gets them, instead of relying on the pool
+// happening to keep a single never-recycled connection. modernc.org/sqlite
+// applies each `_pragma=name(value)` right after opening a connection.
+func sqliteDSN(path string) string {
+	const common = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	if path == ":memory:" {
+		return "file::memory:?" + common + "&_pragma=synchronous(NORMAL)"
+	}
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(path)
+	return "file:" + escaped + "?" + common + "&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+}
+
+// verifyPragmas fails fast if the DSN pragmas did not take effect: previously
+// failures were ignored and foreign_keys/busy_timeout silently degraded.
+func verifyPragmas(ctx context.Context, db *sql.DB, fileBacked bool) error {
+	intChecks := []struct {
+		name  string
+		query string
+		want  int
+	}{
+		{"busy_timeout", "PRAGMA busy_timeout", 5000},
+		{"foreign_keys", "PRAGMA foreign_keys", 1},
+		{"synchronous", "PRAGMA synchronous", 1}, // NORMAL
+	}
+	for _, c := range intChecks {
+		var got int
+		if err := db.QueryRowContext(ctx, c.query).Scan(&got); err != nil {
+			return fmt.Errorf("sqlite pragma %s: %w", c.name, err)
+		}
+		if got != c.want {
+			return fmt.Errorf("sqlite pragma %s = %d, want %d", c.name, got, c.want)
+		}
+	}
+	if fileBacked {
+		var mode string
+		if err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+			return fmt.Errorf("sqlite pragma journal_mode: %w", err)
+		}
+		if !strings.EqualFold(mode, "wal") {
+			return fmt.Errorf("sqlite pragma journal_mode = %q, want wal", mode)
+		}
+	}
+	return nil
+}
+
 func Open(path string) (*DB, error) {
-	if path != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	fileBacked := path != ":memory:"
+	if fileBacked {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, err
 		}
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -111,15 +164,23 @@ func Open(path string) (*DB, error) {
 	db.SetMaxIdleConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err = db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+	// Ping forces the single pooled connection open so pragmas are applied and
+	// a file-backed database exists before we tighten its permissions.
+	if err = db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	if path != ":memory:" {
-		_, _ = db.ExecContext(ctx, "PRAGMA journal_mode=WAL")
+	if fileBacked {
+		// The database holds plaintext WeChat credentials: owner read/write only.
+		if err = os.Chmod(path, 0o600); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("chmod database %s: %w", path, err)
+		}
 	}
-	_, _ = db.ExecContext(ctx, "PRAGMA synchronous=NORMAL")
-	_, _ = db.ExecContext(ctx, "PRAGMA foreign_keys=ON")
+	if err = verifyPragmas(ctx, db, fileBacked); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err = migrateSessionsTable(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -409,10 +470,14 @@ func scanAccountRows(row accountScanner) (*WechatAccount, error) {
 		a.LastCheckedAt = &lastChecked.Int64
 	}
 	if userJSON.Valid && userJSON.String != "" {
-		_ = json.Unmarshal([]byte(userJSON.String), &a.UserInfo)
+		if err := json.Unmarshal([]byte(userJSON.String), &a.UserInfo); err != nil {
+			log.Printf("store: account %d: decode user_info: %v", a.ID, err)
+		}
 	}
 	if credJSON.Valid && credJSON.String != "" {
-		_ = json.Unmarshal([]byte(credJSON.String), &a.Credentials)
+		if err := json.Unmarshal([]byte(credJSON.String), &a.Credentials); err != nil {
+			log.Printf("store: account %d: decode credentials: %v", a.ID, err)
+		}
 	}
 	return &a, nil
 }
@@ -429,7 +494,7 @@ func scanSession(row accountScanner) (*SessionRow, error) {
 	}
 	decoded, err := decodeSessionBlob(blob)
 	if err != nil {
-		return nil, fmt.Errorf("decode session_blob: %w", err)
+		return nil, fmt.Errorf("%w: decode session_blob: %v", ErrSessionCorrupt, err)
 	}
 	s.SessionBlob = decoded
 	return &s, nil

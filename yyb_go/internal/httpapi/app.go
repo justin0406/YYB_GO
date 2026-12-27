@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
+	embedded "yyb_go/resource"
 )
 
 type Config struct {
@@ -48,7 +51,6 @@ type Config struct {
 	// channel disables notifications.
 	NotifyChannel string
 	NotifyToken   string
-	NotifyTopic   string
 	// CookieSecure marks the session cookie Secure. Direct HTTPS is detected
 	// automatically; set this when serving behind an HTTPS reverse proxy.
 	CookieSecure bool
@@ -62,6 +64,9 @@ type App struct {
 	qr        *qr.Client
 	appIDs    *appIDPolicy
 	notify    *notifier
+	// loginLimiter protects POST /login: per-IP token bucket plus a global
+	// concurrency cap (see login_limiter.go).
+	loginLimiter *loginLimiter
 
 	mu         sync.Mutex
 	qrSessions map[string]*qr.Session
@@ -73,7 +78,7 @@ type App struct {
 	// refreshLocks serializes credential refreshes per account; kaRetry
 	// holds keepalive retry deadlines after non-verdict failures.
 	refreshMu    sync.Mutex
-	refreshLocks map[int64]*sync.Mutex
+	refreshLocks map[int64]chan struct{}
 	kaMu         sync.Mutex
 	kaRetry      map[int64]time.Time
 
@@ -86,6 +91,8 @@ type App struct {
 	cancel context.CancelFunc
 	// paceFn overrides Pool.Pace in tests; nil uses the real pacing gate.
 	paceFn func(context.Context, int64) error
+	// resyncFn overrides resyncProfile in tests; nil uses the real lookup.
+	resyncFn func(context.Context, *store.WechatAccount) (*store.WechatAccount, error)
 }
 
 const (
@@ -161,19 +168,25 @@ func NewApp(cfg Config) (*App, error) {
 		pool:         pool,
 		qr:           qr.NewClient(cfg.RequestTimeout),
 		appIDs:       newAppIDPolicy(),
-		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken, cfg.NotifyTopic),
+		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken),
+		loginLimiter: newLoginLimiter(),
 		qrSessions:   map[string]*qr.Session{},
 		sessions:     map[string]time.Time{},
-		refreshLocks: map[int64]*sync.Mutex{},
+		refreshLocks: map[int64]chan struct{}{},
 		kaRetry:      map[int64]time.Time{},
 		stopPurge:    make(chan struct{}),
 		purgeDone:    make(chan struct{}),
 		ctx:          bgCtx,
 		cancel:       bgCancel,
 	}
+	app.notify.ctx = bgCtx
 	app.startPurger()
 	return app, nil
 }
+
+// Context returns the app-lifetime context, cancelled by Close. It is used as
+// the HTTP server base context so in-flight requests are cancelled on shutdown.
+func (a *App) Context() context.Context { return a.ctx }
 
 func (a *App) Close() error {
 	a.cancel()
@@ -183,7 +196,7 @@ func (a *App) Close() error {
 		close(a.stopPurge)
 	}
 	<-a.purgeDone
-	a.notify.wait()
+	a.notify.shutdown()
 	if a.db != nil {
 		return a.db.Close()
 	}
@@ -274,7 +287,6 @@ func (a *App) Handler() http.Handler {
 	router.Any("/health", func(c *gin.Context) {
 		writeJSON(c.Writer, http.StatusOK, gin.H{"ok": true})
 	})
-	router.StaticFS("/static", http.Dir(a.resources.Static))
 	router.Any("/qr", gin.WrapF(a.handleQRRoot))
 	router.Any("/qr/*path", gin.WrapF(a.handleQR))
 	router.Any("/accounts", gin.WrapF(a.handleAccountsRoot))
@@ -410,7 +422,7 @@ func (a *App) pruneSessionsLocked() {
 func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		serveFileOrText(w, r, filepath.Join(a.resources.Templates, "login.html"), fallbackLoginHTML)
+		serveTemplate(w, "login.html")
 	case http.MethodPost:
 		a.doLogin(w, r)
 	default:
@@ -423,9 +435,21 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 const maxLoginBodyBytes = 4 << 10
 
 func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
-	// /login is reachable without authentication; cap the body before
-	// ParseForm so an oversized urlencoded/multipart request cannot buffer
-	// megabytes of memory per unauthenticated connection.
+	// /login is reachable without authentication: bound concurrent attempts
+	// and each client IP's attempt rate before doing any parsing or crypto.
+	if !a.loginLimiter.tryAcquireSlot() {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "too many concurrent login attempts; retry shortly")
+		return
+	}
+	defer a.loginLimiter.releaseSlot()
+	if ok, wait := a.loginLimiter.allow(clientIP(r)); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "too many login attempts; retry later")
+		return
+	}
+	// Cap the body before ParseForm so an oversized urlencoded/multipart
+	// request cannot buffer megabytes of memory per unauthenticated connection.
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Redirect(w, r, "/login?error=1", http.StatusSeeOther)
@@ -520,7 +544,7 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	serveFileOrText(w, r, filepath.Join(a.resources.Templates, "index.html"), fallbackIndexHTML)
+	serveTemplate(w, "index.html")
 }
 
 func (a *App) handleScan(w http.ResponseWriter, r *http.Request) {
@@ -528,7 +552,7 @@ func (a *App) handleScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	serveFileOrText(w, r, filepath.Join(a.resources.Templates, "scan.html"), fallbackScanHTML)
+	serveTemplate(w, "scan.html")
 }
 
 func (a *App) handleDocs(w http.ResponseWriter, r *http.Request) {
@@ -720,7 +744,7 @@ func (a *App) handleAccountRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Ref == "" {
-		a.refreshAll(w, r)
+		a.refreshAll(w, r, body.Force)
 		return
 	}
 	acc, ok := a.resolveAccountRef(w, r, body.Ref)
@@ -796,6 +820,8 @@ func acceptWXAppRoute(w http.ResponseWriter, r *http.Request, path string) bool 
 
 type accountRefIn struct {
 	Ref string `json:"ref"`
+	// Force makes a batch refresh also retry accounts already marked expired.
+	Force bool `json:"force,omitempty"`
 }
 
 type wxappRequest struct {
@@ -834,25 +860,69 @@ func (a *App) callWXApp(w http.ResponseWriter, r *http.Request, requirePayload b
 	}
 	result, err := a.invokeWXApp(r.Context(), acc, body.AppID, body.Payload, call)
 	if err != nil {
-		var expired accountExpiredError
-		switch {
-		case errors.As(err, &expired):
-			writeError(w, http.StatusConflict, "account login_buffer expired (refresh failed); re-scan required")
-		case errors.Is(err, protocol.ErrCircuitOpen):
-			// Local refusal: upstream kept refusing this combination, so the
-			// request never left the service. Retry-After matches the longer
-			// of the two cooldowns.
-			w.Header().Set("Retry-After", "900")
-			writeError(w, http.StatusTooManyRequests, err.Error())
-		case errors.Is(err, protocol.ErrPacingRefused):
-			w.Header().Set("Retry-After", "3")
-			writeError(w, http.StatusTooManyRequests, err.Error())
-		default:
-			writeError(w, http.StatusBadGateway, "call failed: "+err.Error())
-		}
+		a.writeWXAppError(w, acc, body.AppID, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"openid": acc.OpenID, "result": result})
+}
+
+// writeWXAppError maps wxapp failures to HTTP status codes:
+//   - expired account                          → 409 (re-scan required)
+//   - circuit open / pacing refused / budget   → 429 + accurate Retry-After
+//   - caller cancelled / deadline exceeded     → 499 / 504
+//   - everything else (upstream, protocol...)  → 502
+func (a *App) writeWXAppError(w http.ResponseWriter, acc *store.WechatAccount, appID string, err error) {
+	var expired accountExpiredError
+	switch {
+	case errors.As(err, &expired):
+		writeError(w, http.StatusConflict, "account login_buffer expired (refresh failed); re-scan required")
+	case errors.Is(err, protocol.ErrCircuitOpen):
+		// Local refusal: upstream kept refusing this combination, so the
+		// request never left the service. Retry-After is the actual remaining
+		// cooldown (longer of the account and target layers).
+		var accountID int64
+		if acc != nil {
+			accountID = acc.ID
+		}
+		setRetryAfter(w, a.pool.CircuitRetryAfter(accountID, appID), 900)
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, protocol.ErrPacingRefused):
+		var paceErr *protocol.PacingRefusedError
+		if errors.As(err, &paceErr) {
+			setRetryAfter(w, paceErr.RetryAfter, int(protocol.DefaultPaceMaxWait.Seconds()))
+		} else {
+			setRetryAfter(w, 0, int(protocol.DefaultPaceMaxWait.Seconds()))
+		}
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, protocol.ErrLoginBudgetExhausted):
+		var accountID int64
+		if acc != nil {
+			accountID = acc.ID
+		}
+		setRetryAfter(w, a.pool.LoginBudgetRetryAfter(accountID), int(protocol.DefaultLoginWindow.Seconds()))
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, context.Canceled):
+		// Client went away (or server shutdown cancelled the request); 499 is
+		// the conventional non-standard status for that.
+		writeError(w, 499, "request canceled: "+err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "call timed out: "+err.Error())
+	default:
+		writeError(w, http.StatusBadGateway, "call failed: "+err.Error())
+	}
+}
+
+// setRetryAfter writes Retry-After as whole seconds rounded up. A zero or
+// negative duration falls back to fallback seconds.
+func setRetryAfter(w http.ResponseWriter, d time.Duration, fallback int) {
+	secs := fallback
+	if d > 0 {
+		secs = int(math.Ceil(d.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
 }
 
 // decodeOptionalJSON reads an optional JSON body under a hard size cap so an
@@ -893,7 +963,7 @@ func (a *App) resolveAccountRef(w http.ResponseWriter, r *http.Request, ref stri
 	return acc, true
 }
 
-func (a *App) refreshAll(w http.ResponseWriter, r *http.Request) {
+func (a *App) refreshAll(w http.ResponseWriter, r *http.Request, force bool) {
 	// 批量接口受整体预算约束：账号多时串行扫描可能超过分钟级，超时后剩余
 	// 账号快速失败并返回部分结果，而不是把响应挂到超过 WriteTimeout。
 	ctx, cancel := context.WithTimeout(r.Context(), bulkRefreshBudget)
@@ -905,9 +975,22 @@ func (a *App) refreshAll(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(accounts))
 	for _, acc := range accounts {
+		// Same policy as keepalive: an account already judged expired waits for
+		// a re-scan (or an explicit {"force":true} batch) instead of provoking
+		// the upstream again. A single-account refresh with ref stays explicit.
+		if !force && acc.Status != nil && *acc.Status == "expired" {
+			out = append(out, refreshOut(acc, "expired"))
+			continue
+		}
 		out = append(out, refreshOut(acc, a.refreshLiveness(ctx, acc)))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+type resyncFailure struct {
+	ID     int64  `json:"id"`
+	OpenID string `json:"openid,omitempty"`
+	Error  string `json:"error"`
 }
 
 func (a *App) resyncAll(w http.ResponseWriter, r *http.Request) {
@@ -918,16 +1001,23 @@ func (a *App) resyncAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	out := make([]store.AccountPublic, 0, len(accounts))
-	for _, acc := range accounts {
-		updated, err := a.resyncProfile(ctx, acc)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, updated.Public())
+	fn := a.resyncProfile
+	if a.resyncFn != nil {
+		fn = a.resyncFn
 	}
-	writeJSON(w, http.StatusOK, out)
+	updated := make([]store.AccountPublic, 0, len(accounts))
+	failed := make([]resyncFailure, 0)
+	for _, acc := range accounts {
+		fresh, err := fn(ctx, acc)
+		if err != nil {
+			// Collect per-account failures and keep going so one bad row does
+			// not discard the results already produced for the other accounts.
+			failed = append(failed, resyncFailure{ID: acc.ID, OpenID: acc.OpenID, Error: err.Error()})
+			continue
+		}
+		updated = append(updated, fresh.Public())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "errors": failed})
 }
 
 func (a *App) serveAvatar(w http.ResponseWriter, r *http.Request, acc *store.WechatAccount) {
@@ -956,10 +1046,16 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) string {
 	// Serialize per account and re-read first: a scheduled keepalive renewal
 	// and an error-triggered refresh must not race on the same rotating
-	// refresh token, and the caller's snapshot may already be stale.
+	// refresh token, and the caller's snapshot may already be stale. Waiting
+	// for the lock honors ctx so a batch budget or shutdown is not overrun.
 	lock := a.refreshLockFor(acc.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		log.Printf("refresh: account %d waiting for refresh lock: %v", acc.ID, ctx.Err())
+		return "unknown"
+	}
 	if fresh, err := a.db.GetAccount(ctx, acc.ID); err == nil && fresh != nil {
 		acc = fresh
 	}
@@ -967,18 +1063,32 @@ func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) str
 		_ = a.db.SetAccountStatus(ctx, acc.ID, "unknown")
 		return "unknown"
 	}
+	creds := protocol.CredentialsFromMap(acc.Credentials)
+	// Re-check freshness under the lock: another path may have just renewed
+	// the credentials while we were waiting. Calling refresh again would burn
+	// an OAuth call and, because the endpoint refuses renewals spaced too
+	// closely, could be misread as a dead authorization.
+	if refreshDebounced(creds, time.Now(), a.cfg.KeepaliveAhead, refreshDebounce) {
+		return "alive"
+	}
 	// The refresh chain makes up to three upstream/OAuth calls; it must
 	// respect the same per-account pace as normal wxapp traffic.
 	if err := a.paceUpstream(ctx, acc.ID); err != nil {
 		log.Printf("refresh: account %d pacing refused: %v", acc.ID, err)
 		return "unknown"
 	}
-	creds := protocol.CredentialsFromMap(acc.Credentials)
 	result, err := a.qr.RefreshLoginBuffer(ctx, creds)
 	if err != nil {
 		log.Printf("refresh: account %d credential refresh failed (%T): %v", acc.ID, err, err)
 		// Only a server-side rejection means the credentials are really dead;
 		// transport failures leave the status unknown instead of expired.
+		//
+		// A "refresh too frequent" rejection is not distinguishable yet: the
+		// upstream code for it has not been measured, so RefreshRejectedError
+		// keeps classifying as ErrAuthRejected (except -109, which falls back
+		// to check_login). The 60s debounce above prevents our own concurrent
+		// paths from issuing the duplicate refresh that triggers it; revisit
+		// the classification only after capturing the real code.
 		status := "unknown"
 		if errors.Is(err, protocol.ErrAuthRejected) {
 			status = "expired"
@@ -1094,12 +1204,22 @@ func (a *App) paceUpstream(ctx context.Context, accountID int64) error {
 
 func (a *App) invokeGetCode(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any) (map[string]any, error) {
 	res, err := a.pool.GetCode(ctx, acc.LoginBuffer, appID, acc.ID, a.cfg.TCPProxy)
-	if err == nil {
-		if code, _ := res["code"].(string); code == "" {
-			log.Printf("getCode: empty code for account %d app %s", acc.ID, appID)
-		}
+	if err != nil {
+		return res, err
 	}
-	return res, err
+	return checkedCodeResult(res, acc.ID, appID)
+}
+
+// checkedCodeResult rejects an empty wx.login code: the upstream call
+// succeeded at the transport level but produced no usable code, and returning
+// 200 with an empty code would bypass callers' retry logic. Pool.GetCode has
+// already recorded the empty code against the circuit breaker.
+func checkedCodeResult(res map[string]any, accountID int64, appID string) (map[string]any, error) {
+	if code, _ := res["code"].(string); code == "" {
+		log.Printf("getCode: empty code for account %d app %s", accountID, appID)
+		return nil, fmt.Errorf("upstream returned empty code for account %d app %s", accountID, appID)
+	}
+	return res, nil
 }
 
 func (a *App) invokeGetPhoneNumber(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any) (map[string]any, error) {
@@ -1280,13 +1400,17 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 	})
 }
 
-func serveFileOrText(w http.ResponseWriter, r *http.Request, path, fallback string) {
-	if _, err := os.Stat(path); err == nil {
-		http.ServeFile(w, r, path)
+// serveTemplate writes an HTML template embedded in the binary. Templates are
+// never read from the runtime data directory: an upgraded image always serves
+// the pages it was built with, regardless of what an old volume contains.
+func serveTemplate(w http.ResponseWriter, name string) {
+	data, err := embedded.Templates.ReadFile("templates/" + name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "embedded template missing: "+name)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(fallback))
+	_, _ = w.Write(data)
 }
 
 func stringFromAny(v any) string {

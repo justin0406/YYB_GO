@@ -52,13 +52,27 @@ func (g *pacingGate) reserve(accountID int64, minGap, maxWait time.Duration) (wa
 	return wait, true
 }
 
+// PacingRefusedError is returned when the per-account queue is full. It wraps
+// ErrPacingRefused and carries the actual wait until the reserved slot so the
+// HTTP layer can send an accurate Retry-After header.
+type PacingRefusedError struct {
+	AccountID  int64
+	RetryAfter time.Duration
+}
+
+func (e *PacingRefusedError) Error() string {
+	return fmt.Sprintf("%s: account %d 已有排队的请求，稍后重试（同账号请求间隔 %v）", ErrPacingRefused, e.AccountID, DefaultPaceGap)
+}
+
+func (e *PacingRefusedError) Is(target error) bool { return target == ErrPacingRefused }
+
 // Pace waits for the account's slot before an upstream request, or refuses the
 // request when the queue is full. It is traffic shaping only: a refusal never
 // changes account state or credentials.
 func (p *Pool) Pace(ctx context.Context, accountID int64) error {
 	wait, ok := p.pace.reserve(accountID, DefaultPaceGap, DefaultPaceMaxWait)
 	if !ok {
-		return fmt.Errorf("%w: account %d 已有排队的请求，稍后重试（同账号请求间隔 %v）", ErrPacingRefused, accountID, DefaultPaceGap)
+		return &PacingRefusedError{AccountID: accountID, RetryAfter: wait}
 	}
 	if wait <= 0 {
 		return nil

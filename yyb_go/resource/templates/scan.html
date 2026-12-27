@@ -39,7 +39,8 @@
   <script>
     const $ = id => document.getElementById(id);
     const QR_TTL = 110;             // 秒,到点自动重新生成(早于微信真正过期)
-    let sid = null, pollTimer = null, cdTimer = null, secsLeft = 0;
+    const POLL_GAP = 500;           // 每次轮询返回后再等 500ms，避免长轮询请求重叠
+    let sid = null, pollTimer = null, cdTimer = null, secsLeft = 0, pollGen = 0;
 
     async function api(method, url) {
       const r = await fetch(url, { method });
@@ -66,12 +67,13 @@
         .replaceAll("'", "&#039;");
     }
     function setStatus(text, cls) { const s = $("status"); s.textContent = text; s.className = "status " + cls; }
-    function stopTimers() { if (pollTimer) clearInterval(pollTimer); if (cdTimer) clearInterval(cdTimer); pollTimer = cdTimer = null; }
+    function stopTimers() { if (pollTimer) clearTimeout(pollTimer); if (cdTimer) clearInterval(cdTimer); pollTimer = cdTimer = null; }
 
-    function startCountdown() {
+    function startCountdown(gen) {
       secsLeft = QR_TTL;
       $("countdown").textContent = `二维码 ${secsLeft}s 后自动刷新`;
       cdTimer = setInterval(() => {
+        if (gen !== pollGen) { clearInterval(cdTimer); return; }
         secsLeft--;
         $("countdown").textContent = secsLeft > 0 ? `二维码 ${secsLeft}s 后自动刷新` : "二维码已过期，正在刷新…";
         if (secsLeft <= 0) { stopTimers(); newQr(); }
@@ -80,42 +82,55 @@
 
     async function newQr() {
       stopTimers();
+      const gen = ++pollGen;
+      sid = null;
       $("accBox").style.display = "none";
       $("qrWrap").innerHTML = '<span style="color:#c0c4cc">生成中…</span>';
       setStatus("正在获取二维码…", "s-pending");
       $("countdown").textContent = "";
       try {
         const r = await api("POST", "/qr");
+        if (gen !== pollGen) return;
         sid = r.session_id;
-        $("qrWrap").innerHTML = `<img src="${r.image_url}?t=${Date.now()}" alt="二维码">`;
+        $("qrWrap").innerHTML = `<img src="${escapeHTML(r.image_url)}?t=${Date.now()}" alt="二维码">`;
         setStatus("等待扫码…", "s-pending");
-        startCountdown();
-        pollTimer = setInterval(poll, 1500);
-      } catch (e) { setStatus("获取二维码失败: " + JSON.stringify(e.data ?? e), "s-err"); }
+        startCountdown(gen);
+        schedulePoll(gen);
+      } catch (e) { if (gen === pollGen) setStatus("获取二维码失败: " + JSON.stringify(e.data ?? e), "s-err"); }
     }
 
-    async function poll() {
-      if (!sid) return;
+    function schedulePoll(gen) {
+      if (gen !== pollGen || !sid) return;
+      pollTimer = setTimeout(() => poll(gen), POLL_GAP);
+    }
+
+    async function poll(gen) {
+      if (!sid || gen !== pollGen) return;
       let st;
-      try { st = await api("GET", `/qr/${sid}/poll`); } catch { return; }
-      if (st.status === "pending") setStatus("等待扫码…", "s-pending");
-      else if (st.status === "scanned") setStatus("已扫码，请在手机上确认", "s-scanned");
-      else if (st.status === "authorized" || st.status === "confirmed") { stopTimers(); await confirm(); }
+      try { st = await api("GET", `/qr/${sid}/poll`); }
+      catch { if (gen === pollGen) schedulePoll(gen); return; }
+      if (gen !== pollGen) return;
+      if (st.status === "pending") { setStatus("等待扫码…", "s-pending"); schedulePoll(gen); }
+      else if (st.status === "scanned") { setStatus("已扫码，请在手机上确认", "s-scanned"); schedulePoll(gen); }
+      else if (st.status === "authorized" || st.status === "confirmed") { stopTimers(); await confirm(gen); }
       else if (st.status === "expired" || st.status === "unknown") { stopTimers(); setStatus("二维码已失效，正在重新生成…", "s-err"); newQr(); }
       else if (st.status === "cancelled") { stopTimers(); setStatus("已取消，请重新生成二维码", "s-err"); $("countdown").textContent = ""; }
+      else { schedulePoll(gen); }
     }
 
-    async function confirm() {
+    async function confirm(gen) {
+      const currentSid = sid;
       $("countdown").textContent = "";
       setStatus("授权成功，正在入库…", "s-authorized");
       try {
-        const acc = await api("POST", `/qr/${sid}/confirm`);
+        const acc = await api("POST", `/qr/${currentSid}/confirm`);
+        if (gen !== pollGen) return;
         setStatus("✓ 添加成功", "s-ok");
         const name = acc.nickname || acc.alias || acc.openid;
         $("accBox").style.display = "block";
         $("accBox").innerHTML = `<div>账号：<b>${escapeHTML(name)}</b></div><div>openid：${escapeHTML(acc.openid)}</div><div>状态：${escapeHTML(acc.status)}</div>`;
         $("qrWrap").innerHTML = '<span style="color:#67c23a;font-size:48px">✓</span>';
-      } catch (e) { setStatus("入库失败: " + JSON.stringify(e.data ?? e), "s-err"); }
+      } catch (e) { if (gen === pollGen) setStatus("入库失败: " + JSON.stringify(e.data ?? e), "s-err"); }
     }
 
     $("refreshBtn").addEventListener("click", newQr);

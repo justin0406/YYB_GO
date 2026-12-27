@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"log"
-	"sync"
 	"time"
 
 	"yyb_go/internal/protocol"
@@ -23,6 +22,12 @@ const (
 	defaultKeepaliveAhead    = 4 * time.Minute
 	keepaliveRetryBackoff    = 5 * time.Minute
 	keepaliveMinTimeout      = 30 * time.Second
+	// refreshDebounce is how long a successful credential renewal shields the
+	// account from another upstream refresh. The refresh endpoint rejects
+	// renewals spaced under ~10-13 minutes apart, so concurrent recovery paths
+	// (keepalive, /accounts/refresh, error-triggered healing) must reuse the
+	// fresh credentials instead of calling refresh again right away.
+	refreshDebounce = 60 * time.Second
 )
 
 // credentialsDue reports whether the account's credentials should be renewed
@@ -39,6 +44,20 @@ func credentialsDue(creds protocol.LoginBufferCredentials, now time.Time, ahead 
 		return false
 	}
 	return now.Add(ahead).Unix() >= creds.ExpiresAt
+}
+
+// refreshDebounced reports whether the credentials were renewed recently
+// enough that another upstream refresh would be redundant. It only applies
+// when the token is not actually due (near expiry): a token that is due is
+// always renewed regardless of how recently RefreshedAt was recorded.
+func refreshDebounced(creds protocol.LoginBufferCredentials, now time.Time, ahead, debounce time.Duration) bool {
+	if creds.AccessToken == "" || creds.ExpiresAt == 0 || creds.RefreshedAt <= 0 {
+		return false
+	}
+	if credentialsDue(creds, now, ahead) {
+		return false
+	}
+	return now.Sub(time.Unix(creds.RefreshedAt, 0)) < debounce
 }
 
 func (a *App) keepaliveTick(ctx context.Context) {
@@ -116,16 +135,17 @@ func (a *App) keepaliveAccount(ctx context.Context, id int64) {
 	}
 }
 
-// refreshLockFor serializes credential refreshes per account, so a scheduled
-// keepalive renewal and an error-triggered refresh cannot race on the same
-// rotating refresh token.
-func (a *App) refreshLockFor(id int64) *sync.Mutex {
+// refreshLockFor returns the per-account refresh semaphore (a 1-buffered
+// channel so waiting can honor ctx). It serializes credential refreshes per
+// account, so a scheduled keepalive renewal and an error-triggered refresh
+// cannot race on the same rotating refresh token.
+func (a *App) refreshLockFor(id int64) chan struct{} {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
 	if l := a.refreshLocks[id]; l != nil {
 		return l
 	}
-	l := &sync.Mutex{}
+	l := make(chan struct{}, 1)
 	a.refreshLocks[id] = l
 	return l
 }
