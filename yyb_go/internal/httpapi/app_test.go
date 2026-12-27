@@ -575,6 +575,12 @@ func TestScanPagesEscapeAccountFields(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(scan, "setInterval(poll") || !strings.Contains(scan, "setTimeout") {
+		t.Fatalf("scan.html must poll serially with setTimeout instead of overlapping setInterval")
+	}
+	if strings.Contains(fallbackScanHTML, "setInterval(poll") || !strings.Contains(fallbackScanHTML, "setTimeout") {
+		t.Fatalf("fallback scan page must poll serially with setTimeout")
+	}
 	if strings.Contains(fallbackScanHTML, ".innerHTML") {
 		t.Fatalf("fallback scan page must not build HTML by string concatenation")
 	}

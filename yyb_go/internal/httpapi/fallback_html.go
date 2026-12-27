@@ -53,7 +53,9 @@ const fallbackScanHTML = `<!doctype html><html lang="zh-CN"><meta charset="utf-8
 </p>
 </main>
 <script>
-let sid,timer;
+let sid,gen=0,timer=null;
+function stopPoll(){if(timer){clearTimeout(timer);timer=null}}
+function schedulePoll(g){if(g!==gen||!sid)return;timer=setTimeout(()=>poll(g),500)}
 async function api(url,options){
  const resp=await fetch(url,options);
  if(resp.status===401){location.href='/login?next='+encodeURIComponent(location.pathname);throw new Error('unauthorized')}
@@ -65,26 +67,39 @@ async function api(url,options){
  return isEnvelope?data.data:data;
 }
 async function newQR(){
- clearInterval(timer);
+ stopPoll();
+ const g=++gen;
+ sid=null;
  document.getElementById('qr').textContent='请稍候';
  document.getElementById('s').textContent='正在生成二维码';
- const r=await api('/qr',{method:'POST'});
- sid=r.session_id;
- const img=document.createElement('img');
- img.alt='二维码'; img.style.width='240px'; img.style.height='240px'; img.src=r.image_url;
- const qr=document.getElementById('qr'); qr.textContent=''; qr.appendChild(img);
- document.getElementById('s').textContent='等待扫码';
- timer=setInterval(poll,1500);
+ try{
+  const r=await api('/qr',{method:'POST'});
+  if(g!==gen)return;
+  sid=r.session_id;
+  const img=document.createElement('img');
+  img.alt='二维码'; img.style.width='240px'; img.style.height='240px'; img.src=r.image_url;
+  const qr=document.getElementById('qr'); qr.textContent=''; qr.appendChild(img);
+  document.getElementById('s').textContent='等待扫码';
+  schedulePoll(g);
+ }catch(e){if(g===gen)document.getElementById('s').textContent='获取二维码失败: '+(e&&e.message?e.message:e)}
 }
-async function poll(){
- const r=await api('/qr/'+sid+'/poll');
+async function poll(g){
+ if(g!==gen||!sid)return;
+ let r;
+ try{r=await api('/qr/'+sid+'/poll')}catch(e){schedulePoll(g);return}
+ if(g!==gen)return;
  document.getElementById('s').textContent=r.status;
  if(r.status==='authorized'){
-  clearInterval(timer);
-  const a=await api('/qr/'+sid+'/confirm',{method:'POST'});
-  document.getElementById('s').textContent='添加成功: '+(a.nickname||a.openid);
+  stopPoll();
+  try{
+   const a=await api('/qr/'+sid+'/confirm',{method:'POST'});
+   if(g!==gen)return;
+   document.getElementById('s').textContent='添加成功: '+(a.nickname||a.openid);
+  }catch(e){if(g===gen)document.getElementById('s').textContent='入库失败: '+(e&&e.message?e.message:e)}
+  return;
  }
- if(['expired','cancelled','unknown'].includes(r.status)){clearInterval(timer)}
+ if(['expired','cancelled','unknown'].includes(r.status)){stopPoll();return}
+ schedulePoll(g);
 }
 newQR();
 </script></body></html>`
