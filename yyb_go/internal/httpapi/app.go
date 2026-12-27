@@ -568,16 +568,10 @@ func (a *App) handleQRRoot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	a.mu.Lock()
-	a.qrSessions[img.Session.ID] = img.Session
-	keep := make(map[string]bool, len(a.qrSessions))
-	for sid := range a.qrSessions {
-		keep[sid] = true
+	if err := a.storeQRImage(img.Session, img.ImageBytes); err != nil {
+		writeError(w, http.StatusInternalServerError, "write qr image: "+err.Error())
+		return
 	}
-	a.mu.Unlock()
-	path := a.resources.qrPath(img.Session.ID)
-	_ = os.WriteFile(path, img.ImageBytes, 0o644)
-	a.cleanupQR(keep)
 	out := map[string]any{
 		"session_id": img.Session.ID,
 		"status":     img.Session.Status,
@@ -1212,13 +1206,43 @@ func (a *App) pruneQR() {
 	}
 }
 
-func (a *App) cleanupQR(keep map[string]bool) {
+// storeQRImage registers a QR session and writes its image. A failed write
+// rolls the registration back so the session is not advertised without an
+// image; orphaned images are then aged out by cleanupQR.
+func (a *App) storeQRImage(sess *qr.Session, data []byte) error {
+	a.mu.Lock()
+	a.qrSessions[sess.ID] = sess
+	a.mu.Unlock()
+	if err := os.WriteFile(a.resources.qrPath(sess.ID), data, 0o644); err != nil {
+		a.mu.Lock()
+		delete(a.qrSessions, sess.ID)
+		a.mu.Unlock()
+		return err
+	}
+	a.cleanupQR()
+	return nil
+}
+
+// cleanupQR removes orphaned QR image files older than the QR session TTL.
+// A file still referenced by qrSessions is never deleted (membership is
+// re-checked under the lock), and fresh files are left alone so a concurrent
+// POST /qr cannot lose its image to another request's cleanup.
+func (a *App) cleanupQR() {
 	files, _ := filepath.Glob(filepath.Join(a.resources.QR, "*.jpg"))
+	now := time.Now()
 	for _, f := range files {
 		sid := strings.TrimSuffix(filepath.Base(f), ".jpg")
-		if !keep[sid] {
-			_ = os.Remove(f)
+		a.mu.Lock()
+		_, live := a.qrSessions[sid]
+		a.mu.Unlock()
+		if live {
+			continue
 		}
+		info, err := os.Stat(f)
+		if err != nil || now.Sub(info.ModTime()) < a.cfg.QRSessionTTL {
+			continue
+		}
+		_ = os.Remove(f)
 	}
 }
 

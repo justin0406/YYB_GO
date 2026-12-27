@@ -15,8 +15,55 @@ import (
 	"time"
 
 	"yyb_go/internal/protocol"
+	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
 )
+
+func TestStoreQRImageRollsBackOnWriteError(t *testing.T) {
+	app := newTestApp(t, Config{})
+	app.resources.QR = filepath.Join(t.TempDir(), "missing")
+	if err := app.storeQRImage(&qr.Session{ID: "deadbeef"}, []byte("jpg")); err == nil {
+		t.Fatalf("storeQRImage() into missing directory = nil, want error")
+	}
+	if sess := app.getQRSession("deadbeef"); sess != nil {
+		t.Fatalf("failed image write must roll back the QR session registration")
+	}
+}
+
+func TestCleanupQRKeepsLiveAndFreshFiles(t *testing.T) {
+	app := newTestApp(t, Config{QRSessionTTL: time.Minute})
+	const liveID, freshID, staleID = "live000000000000", "fresh00000000000", "stale00000000000"
+	app.mu.Lock()
+	app.qrSessions[liveID] = &qr.Session{ID: liveID, CreatedAt: time.Now()}
+	app.mu.Unlock()
+	for _, id := range []string{liveID, freshID, staleID} {
+		if err := os.WriteFile(app.resources.qrPath(id), []byte("jpg"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", id, err)
+		}
+	}
+	old := time.Now().Add(-2 * time.Minute)
+	for _, id := range []string{liveID, staleID} {
+		if err := os.Chtimes(app.resources.qrPath(id), old, old); err != nil {
+			t.Fatalf("chtimes %s: %v", id, err)
+		}
+	}
+
+	app.cleanupQR()
+
+	exists := func(id string) bool {
+		_, err := os.Stat(app.resources.qrPath(id))
+		return err == nil
+	}
+	if !exists(liveID) {
+		t.Fatalf("cleanupQR removed a live session's image")
+	}
+	if !exists(freshID) {
+		t.Fatalf("cleanupQR removed a fresh image not yet past the TTL")
+	}
+	if exists(staleID) {
+		t.Fatalf("cleanupQR kept a stale orphan image")
+	}
+}
 
 func TestHandlerServesGinRoutesAndSwaggerDocs(t *testing.T) {
 	t.Setenv("GIN_MODE", "test")
