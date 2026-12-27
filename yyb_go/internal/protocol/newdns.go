@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -255,8 +256,19 @@ func orderLonglinkTargets(targets []Target, max int) []Target {
 	return out
 }
 
+var httpHeaderSep = []byte("\r\n\r\n")
+
+// httpBody returns the body after the HTTP header block without converting the
+// header to a string.
+func httpBody(raw []byte) []byte {
+	if idx := bytes.Index(raw, httpHeaderSep); idx >= 0 {
+		return raw[idx+4:]
+	}
+	return raw
+}
+
 func splitHTTP(raw []byte) (string, []byte) {
-	idx := strings.Index(string(raw), "\r\n\r\n")
+	idx := bytes.Index(raw, httpHeaderSep)
 	if idx < 0 {
 		return "", raw
 	}

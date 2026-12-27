@@ -3,9 +3,11 @@ package protocol
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -28,10 +30,9 @@ type mmtlsClient struct {
 	g1Pub  []byte
 	g2Pub  []byte
 
-	clientHello []byte
-	serverPub   []byte
-	secret      []byte
-	master      []byte
+	serverPub []byte
+	secret    []byte
+	master    []byte
 
 	transcript []byte
 	hCertV     []byte
@@ -43,12 +44,20 @@ type mmtlsClient struct {
 	appCKey, appCIV []byte
 	appSKey, appSIV []byte
 
+	// Cached AEAD states for the four traffic directions: the AES key
+	// schedule is derived once per handshake instead of per record.
+	hsCAEAD  cipher.AEAD
+	hsSAEAD  cipher.AEAD
+	appCAEAD cipher.AEAD
+	appSAEAD cipher.AEAD
+
 	txSeq  uint64
 	rxSeq  uint64
 	appSeq uint32
 
-	rxbuf []byte
-	recq  []record
+	rxbuf   []byte
+	readBuf []byte
+	recq    []record
 }
 
 func newMmtlsClient(conn net.Conn, timeout time.Duration) *mmtlsClient {
@@ -81,15 +90,17 @@ func (m *mmtlsClient) nextRecord() (record, error) {
 		if m.timeout > 0 {
 			_ = m.conn.SetReadDeadline(time.Now().Add(m.timeout))
 		}
-		buf := make([]byte, 65536)
-		n, err := m.conn.Read(buf)
+		if m.readBuf == nil {
+			m.readBuf = make([]byte, 65536)
+		}
+		n, err := m.conn.Read(m.readBuf)
 		if err != nil {
 			return record{}, err
 		}
 		if n == 0 {
 			return record{}, io.EOF
 		}
-		m.rxbuf = append(m.rxbuf, buf[:n]...)
+		m.rxbuf = append(m.rxbuf, m.readBuf[:n]...)
 	}
 	r := m.recq[0]
 	m.recq = m.recq[1:]
@@ -116,16 +127,22 @@ func (m *mmtlsClient) sendPlain(contentType byte, payload []byte) error {
 	return nil
 }
 
-func (m *mmtlsClient) sendEncrypted(contentType byte, plaintext, key, iv []byte) error {
-	ct, err := encryptRecordPayload(key, iv, m.txSeq, contentType, plaintext)
-	if err != nil {
-		return err
+func (m *mmtlsClient) sendEncrypted(contentType byte, plaintext []byte, g cipher.AEAD, iv []byte) error {
+	if g == nil {
+		return fmt.Errorf("record cipher not ready")
 	}
-	rec, err := buildRecord(contentType, ct)
-	if err != nil {
-		return err
+	ctLen := len(plaintext) + gcmTagLen
+	if ctLen > 0xffff {
+		return fmt.Errorf("record payload too long: %d", ctLen)
 	}
-	if err = m.sendRaw(rec); err != nil {
+	rec := make([]byte, 5+ctLen)
+	rec[0] = contentType
+	binary.BigEndian.PutUint16(rec[1:3], recordVersion)
+	binary.BigEndian.PutUint16(rec[3:5], uint16(ctLen))
+	var nb [aesIVLen]byte
+	var aad [13]byte
+	g.Seal(rec[5:5], nonceInto(&nb, iv, m.txSeq), plaintext, recordAAD(&aad, m.txSeq, contentType, ctLen))
+	if err := m.sendRaw(rec); err != nil {
 		return err
 	}
 	m.txSeq++
@@ -141,12 +158,15 @@ func (m *mmtlsClient) recvPlain() (byte, []byte, error) {
 	return r.ContentType, r.Payload, nil
 }
 
-func (m *mmtlsClient) recvDecrypt(key, iv []byte) (byte, []byte, error) {
+func (m *mmtlsClient) recvDecrypt(g cipher.AEAD, iv []byte) (byte, []byte, error) {
 	r, err := m.nextRecord()
 	if err != nil {
 		return 0, nil, err
 	}
-	pt, err := decryptRecordPayload(key, iv, m.rxSeq, r.ContentType, r.Payload)
+	if g == nil {
+		return 0, nil, fmt.Errorf("record cipher not ready")
+	}
+	pt, err := decryptRecordPayloadAEAD(g, iv, m.rxSeq, r.ContentType, r.Payload)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -174,7 +194,6 @@ func (m *mmtlsClient) buildClientHello() ([]byte, error) {
 	m.g1Priv = priv
 	m.g1Pub = g1
 	m.g2Pub = g2
-	m.clientHello = ch
 	return ch, nil
 }
 
@@ -216,9 +235,15 @@ func (m *mmtlsClient) recvServerFlight() error {
 	hk := deriveHandshakeKeys(m.secret, hChSh)
 	m.hsCKey, m.hsCIV = hk.ClientKey, hk.ClientIV
 	m.hsSKey, m.hsSIV = hk.ServerKey, hk.ServerIV
+	if m.hsCAEAD, err = newAESGCM(m.hsCKey); err != nil {
+		return err
+	}
+	if m.hsSAEAD, err = newAESGCM(m.hsSKey); err != nil {
+		return err
+	}
 
 	for {
-		_, pt, err := m.recvDecrypt(m.hsSKey, m.hsSIV)
+		_, pt, err := m.recvDecrypt(m.hsSAEAD, m.hsSIV)
 		if err != nil {
 			return err
 		}
@@ -232,6 +257,12 @@ func (m *mmtlsClient) recvServerFlight() error {
 			ak := deriveAppKeys(m.master, m.hFinal)
 			m.appCKey, m.appCIV = ak.ClientKey, ak.ClientIV
 			m.appSKey, m.appSIV = ak.ServerKey, ak.ServerIV
+			if m.appCAEAD, err = newAESGCM(m.appCKey); err != nil {
+				return err
+			}
+			if m.appSAEAD, err = newAESGCM(m.appSKey); err != nil {
+				return err
+			}
 			got, err := parseFinished(mbody)
 			if err != nil {
 				return err
@@ -262,7 +293,7 @@ func (m *mmtlsClient) sendClientFinished() error {
 	if err != nil {
 		return err
 	}
-	return m.sendEncrypted(ctHandshake, msg, m.hsCKey, m.hsCIV)
+	return m.sendEncrypted(ctHandshake, msg, m.hsCAEAD, m.hsCIV)
 }
 
 func (m *mmtlsClient) doHandshake() error {
@@ -307,11 +338,11 @@ func pickAccessPSK(entries []pskEntry) (pskEntry, bool) {
 func (m *mmtlsClient) sendApp(cmd uint32, body []byte) error {
 	pkt := buildShortlink(cmd, m.appSeq, body, defaultVer)
 	m.appSeq++
-	return m.sendEncrypted(ctAppData, pkt, m.appCKey, m.appCIV)
+	return m.sendEncrypted(ctAppData, pkt, m.appCAEAD, m.appCIV)
 }
 
 func (m *mmtlsClient) recvApp() (shortlinkPacket, error) {
-	ct, pt, err := m.recvDecrypt(m.appSKey, m.appSIV)
+	ct, pt, err := m.recvDecrypt(m.appSAEAD, m.appSIV)
 	if err != nil {
 		return shortlinkPacket{}, err
 	}
