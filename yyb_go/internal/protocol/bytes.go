@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"unicode/utf8"
@@ -20,6 +19,16 @@ func varint(n uint64) []byte {
 			return out
 		}
 	}
+}
+
+// appendVarint appends the varint encoding of n to dst without an
+// intermediate slice allocation.
+func appendVarint(dst []byte, n uint64) []byte {
+	for n >= 0x80 {
+		dst = append(dst, byte(n)|0x80)
+		n >>= 7
+	}
+	return append(dst, byte(n))
 }
 
 func readVarint(data []byte, i int) (uint64, int, error) {
@@ -150,7 +159,7 @@ func protobufToMap(data []byte) map[string]any {
 }
 
 func isPrintableShort(s string) bool {
-	if len(s) > 0 && bytes.HasPrefix([]byte(s), []byte("{")) {
+	if len(s) > 0 && s[0] == '{' {
 		return true
 	}
 	if len(s) >= 200 {

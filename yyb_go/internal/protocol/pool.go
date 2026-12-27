@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,7 +42,6 @@ type WmpfSession struct {
 	Session          AppSession
 	PSK              pskEntry
 	ShortlinkTargets []Target
-	CreatedAt        time.Time
 	TCPProxy         string
 	// SessDevice is the stable per-account session device this session was
 	// established with; JSAPI requests must keep presenting it. Empty means
@@ -49,9 +49,20 @@ type WmpfSession struct {
 	SessDevice []byte
 }
 
+// poolStore is the subset of the SQLite store the protocol pool depends on.
+// Keeping it an interface lets pool logic be tested with a fake store.
+type poolStore interface {
+	GetSession(ctx context.Context, accountID int64, tcpProxy string) (*store.SessionRow, error)
+	PutSession(ctx context.Context, accountID int64, uin *int64, sessionBlob map[string]any, expiresAt int64, tcpProxy string) error
+	InvalidateSession(ctx context.Context, accountID int64, tcpProxy string) error
+	GetAccount(ctx context.Context, id int64) (*store.WechatAccount, error)
+	SetAccountUIN(ctx context.Context, id, uin int64) error
+	EnsureSetting(ctx context.Context, key, value string) (string, error)
+}
+
 type Pool struct {
 	cfg Config
-	db  *store.DB
+	db  poolStore
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -69,6 +80,13 @@ type Pool struct {
 }
 
 func NewPool(cfg Config, db *store.DB) *Pool {
+	if db == nil {
+		return newPoolWithStore(cfg, nil)
+	}
+	return newPoolWithStore(cfg, db)
+}
+
+func newPoolWithStore(cfg Config, db poolStore) *Pool {
 	def := DefaultConfig()
 	if cfg.ShortlinkTimeout == 0 {
 		cfg.ShortlinkTimeout = def.ShortlinkTimeout
@@ -348,9 +366,26 @@ func (p *Pool) cachedSession(ctx context.Context, accountID int64, tcpProxy stri
 	return st, true, nil
 }
 
-// lockFor returns the per-(account, proxy) login lock. Entries are never
-// removed, but the map is bounded by accounts × proxy variants (two entries
-// per account at most), so unbounded growth is not a concern.
+// Forget drops in-memory state tied to an account that no longer exists
+// (deleted, or re-created with a new id): breaker verdicts, the pacing slot
+// and the per-(account, proxy) login locks. Live accounts keep their entries;
+// the maps stay bounded by the number of known accounts for normal churn.
+func (p *Pool) Forget(accountID int64) {
+	p.breaker.forget(accountID)
+	p.pace.forget(accountID)
+	prefix := fmt.Sprintf("%d\x00", accountID)
+	p.mu.Lock()
+	for k := range p.locks {
+		if strings.HasPrefix(k, prefix) {
+			delete(p.locks, k)
+		}
+	}
+	p.mu.Unlock()
+}
+
+// lockFor returns the per-(account, proxy) login lock. Entries are removed by
+// Forget when an account is deleted; the map is bounded by accounts × proxy
+// variants (two entries per account at most).
 func (p *Pool) lockFor(key string) *sync.Mutex {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -437,7 +472,6 @@ func (p *Pool) loginViaTarget(ctx context.Context, t Target, loginBuffer string,
 		Session:          appSess,
 		PSK:              psk,
 		ShortlinkTargets: shortTargets,
-		CreatedAt:        time.Now(),
 		TCPProxy:         tcpProxy,
 		SessDevice:       dev.SessDevice,
 	}, nil
@@ -559,7 +593,6 @@ func sessionFromBlob(blob map[string]any) (WmpfSession, error) {
 		},
 		ShortlinkTargets: targetsFromAny(blob["shortlink_targets"]),
 		TCPProxy:         stringAny(blob["tcp_proxy"]),
-		CreatedAt:        time.Now(),
 	}
 	if len(st.ShortlinkTargets) == 0 {
 		st.ShortlinkTargets = []Target{{IP: "120.241.131.173", Port: 80}}

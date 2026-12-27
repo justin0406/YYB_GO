@@ -77,58 +77,63 @@ func mmtlsSecret(priv *ecdh.PrivateKey, peerPub []byte) ([]byte, error) {
 	return sum[:], nil
 }
 
-func nonce(iv []byte, seq uint64) []byte {
-	out := append([]byte(nil), iv...)
+func newAESGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// nonceInto derives the per-record nonce (IV XOR big-endian seq) into a stack
+// array so record encryption does not allocate per record.
+func nonceInto(dst *[aesIVLen]byte, iv []byte, seq uint64) []byte {
+	copy(dst[:], iv)
 	var s [8]byte
 	binary.BigEndian.PutUint64(s[:], seq)
+	start := aesIVLen - 8
 	for i := 0; i < 8; i++ {
-		out[len(out)-8+i] ^= s[i]
+		dst[start+i] ^= s[i]
 	}
-	return out
+	return dst[:]
 }
 
-func gcmEncrypt(key, iv []byte, seq uint64, plaintext, aad []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	g, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	return g.Seal(nil, nonce(iv, seq), plaintext, aad), nil
-}
-
-func gcmDecrypt(key, iv []byte, seq uint64, ciphertext, aad []byte) ([]byte, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	g, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	return g.Open(nil, nonce(iv, seq), ciphertext, aad)
-}
-
-func buildRecordAAD(seq uint64, contentType byte, cipherLen int) []byte {
-	out := make([]byte, 13)
-	binary.BigEndian.PutUint64(out[0:8], seq)
-	out[8] = contentType
-	out[9] = 0xf1
-	out[10] = 0x03
-	binary.BigEndian.PutUint16(out[11:13], uint16(cipherLen))
-	return out
+func recordAAD(dst *[13]byte, seq uint64, contentType byte, cipherLen int) []byte {
+	binary.BigEndian.PutUint64(dst[0:8], seq)
+	dst[8] = contentType
+	dst[9] = 0xf1
+	dst[10] = 0x03
+	binary.BigEndian.PutUint16(dst[11:13], uint16(cipherLen))
+	return dst[:]
 }
 
 func encryptRecordPayload(key, iv []byte, seq uint64, contentType byte, plaintext []byte) ([]byte, error) {
-	aad := buildRecordAAD(seq, contentType, len(plaintext)+gcmTagLen)
-	return gcmEncrypt(key, iv, seq, plaintext, aad)
+	g, err := newAESGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	return encryptRecordPayloadAEAD(g, iv, seq, contentType, plaintext)
+}
+
+func encryptRecordPayloadAEAD(g cipher.AEAD, iv []byte, seq uint64, contentType byte, plaintext []byte) ([]byte, error) {
+	var nb [aesIVLen]byte
+	var aad [13]byte
+	out := make([]byte, 0, len(plaintext)+gcmTagLen)
+	return g.Seal(out, nonceInto(&nb, iv, seq), plaintext, recordAAD(&aad, seq, contentType, len(plaintext)+gcmTagLen)), nil
 }
 
 func decryptRecordPayload(key, iv []byte, seq uint64, contentType byte, ct []byte) ([]byte, error) {
-	aad := buildRecordAAD(seq, contentType, len(ct))
-	return gcmDecrypt(key, iv, seq, ct, aad)
+	g, err := newAESGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	return decryptRecordPayloadAEAD(g, iv, seq, contentType, ct)
+}
+
+func decryptRecordPayloadAEAD(g cipher.AEAD, iv []byte, seq uint64, contentType byte, ct []byte) ([]byte, error) {
+	var nb [aesIVLen]byte
+	var aad [13]byte
+	return g.Open(nil, nonceInto(&nb, iv, seq), ct, recordAAD(&aad, seq, contentType, len(ct)))
 }
 
 type trafficKeys struct {
@@ -188,43 +193,49 @@ func derivePSKOneWayKeys(psk, label, hsHash []byte) trafficKeys {
 }
 
 func aesGCMEncryptLayout(key, aad, plaintext []byte) ([]byte, error) {
-	iv := make([]byte, 12)
-	if _, err := rand.Read(iv); err != nil {
-		return nil, err
-	}
-	block, err := aes.NewCipher(key)
+	g, err := newAESGCM(key)
 	if err != nil {
 		return nil, err
 	}
-	g, err := cipher.NewGCM(block)
-	if err != nil {
+	return aesGCMEncryptLayoutAEAD(g, aad, plaintext)
+}
+
+// aesGCMEncryptLayoutAEAD seals into a single allocation laid out as
+// body || iv || tag (the ilink layout).
+func aesGCMEncryptLayoutAEAD(g cipher.AEAD, aad, plaintext []byte) ([]byte, error) {
+	n := len(plaintext)
+	out := make([]byte, n+aesIVLen+gcmTagLen)
+	var iv [aesIVLen]byte
+	if _, err := rand.Read(iv[:]); err != nil {
 		return nil, err
 	}
-	ct := g.Seal(nil, iv, plaintext, aad)
-	tag := ct[len(ct)-gcmTagLen:]
-	body := ct[:len(ct)-gcmTagLen]
-	out := make([]byte, 0, len(body)+12+16)
-	out = append(out, body...)
-	out = append(out, iv...)
-	out = append(out, tag...)
+	// Seal writes body||tag at out[0:n+16]; shift the tag right by the IV
+	// length to make room for body||iv||tag, then store the IV.
+	g.Seal(out[:0], iv[:], plaintext, aad)
+	copy(out[n+aesIVLen:n+aesIVLen+gcmTagLen], out[n:n+gcmTagLen])
+	copy(out[n:n+aesIVLen], iv[:])
 	return out, nil
 }
 
 func aesGCMDecryptLayout(key, aad, blob []byte) ([]byte, error) {
-	if len(blob) < 28 {
+	if len(blob) < aesIVLen+gcmTagLen {
 		return nil, fmt.Errorf("GCM blob too short")
 	}
-	ct := blob[:len(blob)-28]
-	iv := blob[len(blob)-28 : len(blob)-16]
-	tag := blob[len(blob)-16:]
-	wire := append(append([]byte(nil), ct...), tag...)
-	block, err := aes.NewCipher(key)
+	g, err := newAESGCM(key)
 	if err != nil {
 		return nil, err
 	}
-	g, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
+	return aesGCMDecryptLayoutAEAD(g, aad, blob)
+}
+
+// aesGCMDecryptLayoutAEAD reverses body||iv||tag with cached AEAD state.
+func aesGCMDecryptLayoutAEAD(g cipher.AEAD, aad, blob []byte) ([]byte, error) {
+	if len(blob) < aesIVLen+gcmTagLen {
+		return nil, fmt.Errorf("GCM blob too short")
 	}
-	return g.Open(nil, iv, wire, aad)
+	n := len(blob) - aesIVLen - gcmTagLen
+	wire := make([]byte, n+gcmTagLen)
+	copy(wire, blob[:n])
+	copy(wire[n:], blob[n+aesIVLen:n+aesIVLen+gcmTagLen])
+	return g.Open(nil, blob[n:n+aesIVLen], wire, aad)
 }

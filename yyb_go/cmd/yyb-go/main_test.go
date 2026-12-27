@@ -19,3 +19,28 @@ func TestValidateListenAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigHelpers(t *testing.T) {
+	if got := firstNonEmpty("", " ", "x", "y"); got != " " {
+		t.Fatalf("firstNonEmpty = %q, want first non-empty string", got)
+	}
+	if got := firstNonEmpty("", ""); got != "" {
+		t.Fatalf("firstNonEmpty(all empty) = %q", got)
+	}
+	if got := firstNonEmpty("a", "b"); got != "a" {
+		t.Fatalf("firstNonEmpty = %q", got)
+	}
+	for _, v := range []string{"1", "true", "TRUE", " yes ", "on"} {
+		if !envIsTruthy(v) {
+			t.Fatalf("envIsTruthy(%q) = false", v)
+		}
+	}
+	for _, v := range []string{"", "0", "false", "off", "no"} {
+		if envIsTruthy(v) {
+			t.Fatalf("envIsTruthy(%q) = true", v)
+		}
+	}
+	if !isLoopbackHost("127.0.0.1") || !isLoopbackHost("localhost") || isLoopbackHost("8.8.8.8") {
+		t.Fatal("isLoopbackHost mismatch")
+	}
+}

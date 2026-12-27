@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -27,17 +26,17 @@ type appIDPolicy struct {
 	denied map[string]string // lower-case AppID → reason shown to the caller
 }
 
-func newAppIDPolicy() *appIDPolicy {
+func newAppIDPolicy(allowList, denyList string) *appIDPolicy {
 	p := &appIDPolicy{denied: map[string]string{}}
 	for id, label := range builtinDeniedAppIDs {
 		p.denied[id] = fmt.Sprintf("%s 是网站应用而不是小程序，用它取码会让账号授权在数秒内失效；确需使用请在服务端设置 YYB_CODE_ALLOW_APPIDS 放行", label)
 	}
-	for _, id := range envAppIDList("YYB_CODE_DENY_APPIDS") {
+	for _, id := range splitAppIDList(denyList) {
 		if _, builtin := p.denied[id]; !builtin {
 			p.denied[id] = "已在服务端 YYB_CODE_DENY_APPIDS 中禁用"
 		}
 	}
-	for _, id := range envAppIDList("YYB_CODE_ALLOW_APPIDS") {
+	for _, id := range splitAppIDList(allowList) {
 		delete(p.denied, id)
 	}
 	return p
@@ -51,9 +50,9 @@ func (p *appIDPolicy) check(appID string) string {
 	return p.denied[strings.ToLower(strings.TrimSpace(appID))]
 }
 
-func envAppIDList(name string) []string {
+func splitAppIDList(raw string) []string {
 	var out []string
-	for _, part := range strings.FieldsFunc(os.Getenv(name), func(r rune) bool {
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ';' || r == ' ' || r == '\n' || r == '\t'
 	}) {
 		if id := strings.ToLower(strings.TrimSpace(part)); id != "" {

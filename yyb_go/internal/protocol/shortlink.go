@@ -40,6 +40,10 @@ func build0RTTRequest(entry pskEntry, envelope []byte) ([]byte, []byte, []byte, 
 	}
 	hEarly := sha256.Sum256(pskCH)
 	ek := derivePSKOneWayKeys(psk, labelEarlyKeys, hEarly[:])
+	ekAEAD, err := newAESGCM(ek.Key)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	type8 := append([]byte(nil), type8Prefix...)
 	var tmp [4]byte
 	binary.BigEndian.PutUint32(tmp[:], ts)
@@ -48,19 +52,19 @@ func build0RTTRequest(entry pskEntry, envelope []byte) ([]byte, []byte, []byte, 
 	body := []byte{}
 	r0, _ := buildRecord(ctPSKHandshake, pskCH)
 	body = append(body, r0...)
-	ct1, err := encryptRecordPayload(ek.Key, ek.IV, 1, ctPSKHandshake, type8)
+	ct1, err := encryptRecordPayloadAEAD(ekAEAD, ek.IV, 1, ctPSKHandshake, type8)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	r1, _ := buildRecord(ctPSKHandshake, ct1)
 	body = append(body, r1...)
-	ct2, err := encryptRecordPayload(ek.Key, ek.IV, 2, ctAppData, envelope)
+	ct2, err := encryptRecordPayloadAEAD(ekAEAD, ek.IV, 2, ctAppData, envelope)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	r2, _ := buildRecord(ctAppData, ct2)
 	body = append(body, r2...)
-	ct3, err := encryptRecordPayload(ek.Key, ek.IV, 3, ctAlert, earlyAlert)
+	ct3, err := encryptRecordPayloadAEAD(ekAEAD, ek.IV, 3, ctAlert, earlyAlert)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -125,7 +129,7 @@ func send0RTTRaw(ctx context.Context, target Target, entry pskEntry, recvKey, en
 	if err != nil {
 		return nil, nil, err
 	}
-	_, responseBody := splitHTTP(raw)
+	responseBody := httpBody(raw)
 	if len(responseBody) == 0 {
 		return nil, nil, fmt.Errorf("empty ShortLink response")
 	}
@@ -160,8 +164,12 @@ func parse0RTTResponse(rbody, psk, pskCH, type8, recvKey []byte) ([]byte, []byte
 	for _, trans := range candidates {
 		h := sha256.Sum256(trans)
 		hk := derivePSKOneWayKeys(psk, labelHandshakeKeys, h[:])
+		hkAEAD, err := newAESGCM(hk.Key)
+		if err != nil {
+			continue
+		}
 		for _, seq := range []uint64{2, 1, 3} {
-			ad, err := decryptRecordPayload(hk.Key, hk.IV, seq, ctAppData, appdata)
+			ad, err := decryptRecordPayloadAEAD(hkAEAD, hk.IV, seq, ctAppData, appdata)
 			if err != nil {
 				continue
 			}
@@ -218,14 +226,65 @@ func IsApplicationRequestRejection(err error) bool {
 // transport, field 23: application). It only fires when the body is exactly a
 // header with nothing after it, i.e. there is no encrypted payload to lose.
 func shortlinkHeaderRejection(body []byte) error {
-	fields, _, size, err := decodeWpkgHead(body)
-	if err != nil || size != len(body) {
+	i := 0
+	if _, ni, err := readVarint(body, i); err != nil {
+		return nil
+	} else {
+		i = ni
+	}
+	var f4, f23 uint64
+	for {
+		fn, ni, err := readVarint(body, i)
+		if err != nil {
+			return nil
+		}
+		i = ni
+		if fn == 0 {
+			break
+		}
+		v, ni, err := readVarint(body, i)
+		if err != nil {
+			return nil
+		}
+		i = ni
+		switch fn {
+		case 4:
+			f4 = v
+		case 23:
+			f23 = v
+		}
+	}
+	for {
+		fn, ni, err := readVarint(body, i)
+		if err != nil {
+			return nil
+		}
+		i = ni
+		if fn == 0 {
+			break
+		}
+		ln, ni, err := readVarint(body, i)
+		if err != nil {
+			return nil
+		}
+		i = ni
+		if ln > uint64(len(body)-i) {
+			return nil
+		}
+		i += int(ln)
+	}
+	_, ni, err := readVarint(body, i)
+	if err != nil {
 		return nil
 	}
-	if code := int64(fields[4]); code != 0 {
+	i = ni
+	if i != len(body) {
+		return nil
+	}
+	if code := int64(f4); code != 0 {
 		return &ShortlinkRejectedError{Code: code, Transport: true}
 	}
-	if code := int64(fields[23]); code != 0 {
+	if code := int64(f23); code != 0 {
 		return &ShortlinkRejectedError{Code: code}
 	}
 	return nil

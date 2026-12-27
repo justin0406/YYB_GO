@@ -49,18 +49,20 @@ func main() {
 	}
 
 	cfg := httpapi.Config{
-		ResourceRoot:   *resourceRoot,
-		DBFilename:     *dbFilename,
-		TCPProxy:       *tcpProxy,
-		AuthUser:       user,
-		AuthPassword:   password,
-		CookieSecure:   secureCookie,
-		SessionTTL:     30 * time.Minute,
-		RequestTimeout: 8 * time.Second,
-		AvatarTimeout:  10 * time.Second,
-		QRSessionTTL:   5 * time.Minute,
-		NotifyChannel:  notifyChannel,
-		NotifyToken:    notifyToken,
+		ResourceRoot:    *resourceRoot,
+		DBFilename:      *dbFilename,
+		TCPProxy:        *tcpProxy,
+		AuthUser:        user,
+		AuthPassword:    password,
+		CookieSecure:    secureCookie,
+		SessionTTL:      30 * time.Minute,
+		RequestTimeout:  8 * time.Second,
+		AvatarTimeout:   10 * time.Second,
+		QRSessionTTL:    5 * time.Minute,
+		NotifyChannel:   notifyChannel,
+		NotifyToken:     notifyToken,
+		CodeAllowAppIDs: strings.TrimSpace(os.Getenv("YYB_CODE_ALLOW_APPIDS")),
+		CodeDenyAppIDs:  strings.TrimSpace(os.Getenv("YYB_CODE_DENY_APPIDS")),
 	}
 
 	app, err := httpapi.NewApp(cfg)

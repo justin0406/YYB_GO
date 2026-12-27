@@ -253,7 +253,9 @@ func decodeWpkgHead(data []byte) (map[int]uint64, map[int][]byte, int, error) {
 		if i+int(ln) > len(data) {
 			return nil, nil, 0, fmt.Errorf("wpkg bytes field truncated")
 		}
-		byts[int(fn)] = append([]byte(nil), data[i:i+int(ln)]...)
+		// Byte fields are returned as views into data: callers only inspect
+		// them or feed sub-slices to AEAD/LZ4 without mutating the payload.
+		byts[int(fn)] = data[i : i+int(ln)]
 		i += int(ln)
 	}
 	_, ni, err := readVarint(data, i)
@@ -400,16 +402,55 @@ func buildJSAPIPlaintext(uin int64, appID string, transURL []byte, transCmdID ui
 	return out
 }
 
+// Static segments of the session wpkg header. Everything except the two uin
+// fields and the device/f9 byte fields is constant, so the header is assembled
+// from these pre-encoded pieces with a single allocation.
+var (
+	sessionHeadPreUin = []byte{0x01, 0x01, 0x01, 0x02}
+	// Fields 3..21 followed by the field 22 tag.
+	sessionHeadMid = []byte{
+		0x03, 0x00, 0x04, 0x00, 0x05, 0x81, 0x82, 0x20, 0x06, 0x0b,
+		0x07, 0x00, 0x08, 0x00, 0x09, 0x00, 0x0a, 0x01, 0x0b, 0x00,
+		0x0c, 0x00, 0x0d, 0x00, 0x11, 0x00, 0x12, 0x01, 0x14, 0xe0,
+		0x0b, 0x15, 0x00, 0x16,
+	}
+	// Fields 23..30, zero terminator, byte field 14 (empty), field 24 tag.
+	sessionHeadTail = []byte{
+		0x17, 0x00, 0x19, 0x10, 0x1a, 0x04, 0x1c, 0x01, 0x1d, 0x01,
+		0x1e, 0x00, 0x00, 0x0e, 0x00, 0x18,
+	}
+)
+
+func appendVarintLen(n uint64) int {
+	l := 1
+	for n >= 0x80 {
+		n >>= 7
+		l++
+	}
+	return l
+}
+
 func sessionWpkgHead(uin int64, f9, deviceID []byte) []byte {
 	if len(deviceID) == 0 {
 		deviceID = ilinkDevice
 	}
-	ints := map[int]uint64{
-		1: 1, 2: uint64(uin), 3: 0, 4: 0, 5: clientVersion, 6: 11, 7: 0, 8: 0, 9: 0,
-		10: 1, 11: 0, 12: 0, 13: 0, 17: 0, 18: 1, 20: 1504, 21: 0, 22: uint64(uin),
-		23: 0, 25: 16, 26: 4, 28: 1, 29: 1, 30: 0,
-	}
-	return wpkgHead(ints, map[int][]byte{14: []byte{}, 24: deviceID, 27: f9})
+	fixed := len(sessionHeadPreUin) + len(sessionHeadMid) + len(sessionHeadTail) + 1 + 1 + 3
+	capHint := fixed + 2*appendVarintLen(uint64(uin)) + len(deviceID) + len(f9)
+	out := make([]byte, 0, capHint)
+	out = append(out, sessionHeadPreUin...)
+	out = appendVarint(out, uint64(uin))
+	out = append(out, sessionHeadMid...)
+	out = appendVarint(out, uint64(uin))
+	out = append(out, sessionHeadTail...)
+	out = appendVarint(out, uint64(len(deviceID)))
+	out = append(out, deviceID...)
+	out = append(out, 0x1b) // field 27 (f9)
+	out = appendVarint(out, uint64(len(f9)))
+	out = append(out, f9...)
+	prefixLen := len(out)
+	out = append(out, 0)
+	out = appendVarint(out, uint64(prefixLen+1))
+	return out
 }
 
 func buildTransferPacket(session AppSession, plaintext []byte) ([]byte, error) {
@@ -437,31 +478,107 @@ func buildTransferPacket(session AppSession, plaintext []byte) ([]byte, error) {
 	return out, nil
 }
 
+// wpkgHeadLen walks a wpkg header and returns its byte length without
+// allocating maps or copying byte fields.
+func wpkgHeadLen(data []byte) (int, bool) {
+	i := 0
+	if _, ni, err := readVarint(data, i); err != nil {
+		return 0, false
+	} else {
+		i = ni
+	}
+	for {
+		fn, ni, err := readVarint(data, i)
+		if err != nil {
+			return 0, false
+		}
+		i = ni
+		if fn == 0 {
+			break
+		}
+		_, ni, err = readVarint(data, i)
+		if err != nil {
+			return 0, false
+		}
+		i = ni
+	}
+	for {
+		fn, ni, err := readVarint(data, i)
+		if err != nil {
+			return 0, false
+		}
+		i = ni
+		if fn == 0 {
+			break
+		}
+		ln, ni, err := readVarint(data, i)
+		if err != nil {
+			return 0, false
+		}
+		i = ni
+		if ln > uint64(len(data)-i) {
+			return 0, false
+		}
+		i += int(ln)
+	}
+	_, ni, err := readVarint(data, i)
+	if err != nil {
+		return 0, false
+	}
+	return ni, true
+}
+
+// sessionDecrypt tries the declared wpkg header length first, then falls back
+// to scanning the first 220 byte offsets. The AEAD is constructed once and
+// scratch buffers are reused across attempts, so the (common when a session is
+// stale) failure path costs a couple of buffers instead of hundreds of setups.
 func sessionDecrypt(body, recvKey []byte) ([]byte, error) {
-	offsets := []int{}
-	if _, _, hlen, err := decodeWpkgHead(body); err == nil {
-		offsets = append(offsets, hlen)
+	g, err := newAESGCM(recvKey)
+	if err != nil {
+		return nil, fmt.Errorf("%w: response decrypt failed", ErrStaleSession)
+	}
+	hlen, haveHlen := wpkgHeadLen(body)
+	var wire []byte
+	var out []byte
+	try := func(off int) ([]byte, bool) {
+		if off < 0 || off >= len(body) {
+			return nil, false
+		}
+		blob := body[off:]
+		if len(blob) < 29 {
+			return nil, false
+		}
+		n := len(blob) - aesIVLen - gcmTagLen
+		if cap(wire) < n+gcmTagLen {
+			wire = make([]byte, n+gcmTagLen)
+		}
+		wire = wire[:n+gcmTagLen]
+		copy(wire, blob[:n])
+		copy(wire[n:], blob[n+aesIVLen:n+aesIVLen+gcmTagLen])
+		if cap(out) < n {
+			out = make([]byte, n)
+		}
+		comp, err := g.Open(out[:0], blob[n:n+aesIVLen], wire, nil)
+		if err != nil {
+			return nil, false
+		}
+		pt, err := lz4Decompress(comp)
+		if err != nil {
+			return nil, false
+		}
+		return pt, true
+	}
+	if haveHlen {
+		if pt, ok := try(hlen); ok {
+			return pt, nil
+		}
 	}
 	limit := min(len(body), 220)
 	for i := 0; i < limit; i++ {
-		offsets = append(offsets, i)
-	}
-	seen := map[int]bool{}
-	for _, off := range offsets {
-		if seen[off] || off < 0 || off >= len(body) {
+		if haveHlen && i == hlen {
 			continue
 		}
-		seen[off] = true
-		blob := body[off:]
-		if len(blob) < 29 {
-			continue
-		}
-		comp, err := aesGCMDecryptLayout(recvKey, nil, blob)
-		if err != nil {
-			continue
-		}
-		pt, err := lz4Decompress(comp)
-		if err == nil {
+		if pt, ok := try(i); ok {
 			return pt, nil
 		}
 	}
