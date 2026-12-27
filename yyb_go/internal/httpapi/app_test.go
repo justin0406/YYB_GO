@@ -8,13 +8,62 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"yyb_go/internal/protocol"
+	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
 )
+
+func TestStoreQRImageRollsBackOnWriteError(t *testing.T) {
+	app := newTestApp(t, Config{})
+	app.resources.QR = filepath.Join(t.TempDir(), "missing")
+	if err := app.storeQRImage(&qr.Session{ID: "deadbeef"}, []byte("jpg")); err == nil {
+		t.Fatalf("storeQRImage() into missing directory = nil, want error")
+	}
+	if sess := app.getQRSession("deadbeef"); sess != nil {
+		t.Fatalf("failed image write must roll back the QR session registration")
+	}
+}
+
+func TestCleanupQRKeepsLiveAndFreshFiles(t *testing.T) {
+	app := newTestApp(t, Config{QRSessionTTL: time.Minute})
+	const liveID, freshID, staleID = "live000000000000", "fresh00000000000", "stale00000000000"
+	app.mu.Lock()
+	app.qrSessions[liveID] = &qr.Session{ID: liveID, CreatedAt: time.Now()}
+	app.mu.Unlock()
+	for _, id := range []string{liveID, freshID, staleID} {
+		if err := os.WriteFile(app.resources.qrPath(id), []byte("jpg"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", id, err)
+		}
+	}
+	old := time.Now().Add(-2 * time.Minute)
+	for _, id := range []string{liveID, staleID} {
+		if err := os.Chtimes(app.resources.qrPath(id), old, old); err != nil {
+			t.Fatalf("chtimes %s: %v", id, err)
+		}
+	}
+
+	app.cleanupQR()
+
+	exists := func(id string) bool {
+		_, err := os.Stat(app.resources.qrPath(id))
+		return err == nil
+	}
+	if !exists(liveID) {
+		t.Fatalf("cleanupQR removed a live session's image")
+	}
+	if !exists(freshID) {
+		t.Fatalf("cleanupQR removed a fresh image not yet past the TTL")
+	}
+	if exists(staleID) {
+		t.Fatalf("cleanupQR kept a stale orphan image")
+	}
+}
 
 func TestHandlerServesGinRoutesAndSwaggerDocs(t *testing.T) {
 	t.Setenv("GIN_MODE", "test")
@@ -313,6 +362,7 @@ func TestInvokeWXAppExpiredShortCircuit(t *testing.T) {
 
 func TestInvokeWXAppErrorClassification(t *testing.T) {
 	app := newTestApp(t, Config{})
+	app.paceFn = func(context.Context, int64) error { return nil }
 	ctx := context.Background()
 	acc, err := app.db.UpsertAccount(ctx, "openid-classify", "buffer", nil, nil, nil, nil, nil, nil)
 	if err != nil {
@@ -374,6 +424,206 @@ func TestJSONBodyOverLimitIsRejected(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversized JSON body status = %d, want 400", rec.Code)
+	}
+}
+
+func TestInvokeWXAppPacesEveryUpstreamStep(t *testing.T) {
+	ctx := context.Background()
+
+	// stale -> retry succeeds: entry and retry each take a paced slot.
+	app := newTestApp(t, Config{})
+	app.paceFn = func(context.Context, int64) error { return nil }
+	acc, err := app.db.UpsertAccount(ctx, "openid-pace-1", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	var events []string
+	app.paceFn = func(context.Context, int64) error {
+		events = append(events, "pace")
+		return nil
+	}
+	calls := 0
+	_, err = app.invokeWXApp(ctx, acc, "wxapp", nil, func(context.Context, *store.WechatAccount, string, map[string]any) (map[string]any, error) {
+		calls++
+		events = append(events, "call")
+		if calls == 1 {
+			return nil, fmt.Errorf("stale: %w", protocol.ErrStaleSession)
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	if err != nil {
+		t.Fatalf("invokeWXApp() error = %v", err)
+	}
+	if got := strings.Join(events, ","); got != "pace,call,pace,call" {
+		t.Fatalf("events = %s, want pace,call,pace,call", got)
+	}
+
+	// stale -> auth rejected -> forced refresh: the refresh takes its own slot.
+	app2 := newTestApp(t, Config{})
+	// Credentials without a refresh token make the refresh fail locally
+	// (ErrAuthRejected -> expired) without touching the network.
+	acc2, err := app2.db.UpsertAccount(ctx, "openid-pace-2", "buffer", nil, nil, nil, nil,
+		map[string]any{"openid": "openid-pace-2", "accesstoken": "tok"}, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	events = nil
+	app2.paceFn = func(context.Context, int64) error {
+		events = append(events, "pace")
+		return nil
+	}
+	calls = 0
+	_, err = app2.invokeWXApp(ctx, acc2, "wxapp", nil, func(context.Context, *store.WechatAccount, string, map[string]any) (map[string]any, error) {
+		calls++
+		events = append(events, "call")
+		if calls == 1 {
+			return nil, fmt.Errorf("stale: %w", protocol.ErrStaleSession)
+		}
+		return nil, fmt.Errorf("rejected: %w", protocol.ErrAuthRejected)
+	})
+	var expiredErr accountExpiredError
+	if !errors.As(err, &expiredErr) {
+		t.Fatalf("invokeWXApp() error = %v, want accountExpiredError", err)
+	}
+	if got := strings.Join(events, ","); got != "pace,call,pace,call,pace" {
+		t.Fatalf("events = %s, want pace,call,pace,call,pace", got)
+	}
+
+	// A pacing refusal before the stale retry returns 429-class error without
+	// issuing the retry.
+	app3 := newTestApp(t, Config{})
+	acc3, err := app3.db.UpsertAccount(ctx, "openid-pace-3", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	paceCalls := 0
+	app3.paceFn = func(context.Context, int64) error {
+		paceCalls++
+		if paceCalls > 1 {
+			return fmt.Errorf("%w: queue full", protocol.ErrPacingRefused)
+		}
+		return nil
+	}
+	calls = 0
+	_, err = app3.invokeWXApp(ctx, acc3, "wxapp", nil, func(context.Context, *store.WechatAccount, string, map[string]any) (map[string]any, error) {
+		calls++
+		return nil, fmt.Errorf("stale: %w", protocol.ErrStaleSession)
+	})
+	if !errors.Is(err, protocol.ErrPacingRefused) {
+		t.Fatalf("invokeWXApp() error = %v, want ErrPacingRefused", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (retry refused before reaching upstream)", calls)
+	}
+}
+
+func TestNewAppDoesNotBlockOnInitialKeepalive(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	seed, err := NewApp(Config{ResourceRoot: root, RequestTimeout: time.Second, SessionTTL: time.Minute, QRSessionTTL: time.Minute})
+	if err != nil {
+		t.Fatalf("NewApp() error = %v", err)
+	}
+	creds := map[string]any{
+		"openid":       "openid-due",
+		"accesstoken":  "token",
+		"refreshtoken": "refresh",
+		"expires_at":   time.Now().Add(30 * time.Second).Unix(),
+	}
+	if _, err := seed.db.UpsertAccount(ctx, "openid-due", "buffer", nil, nil, nil, nil, creds, nil); err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	_ = seed.Close()
+
+	start := time.Now()
+	app, err := NewApp(Config{ResourceRoot: root, RequestTimeout: time.Second, SessionTTL: time.Minute, QRSessionTTL: time.Minute})
+	if err != nil {
+		t.Fatalf("second NewApp() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		_ = app.Close()
+		t.Fatalf("NewApp() blocked on the initial keepalive for %v", elapsed)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = app.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not cancel the in-flight keepalive within 3s")
+	}
+}
+
+func TestScanPagesEscapeAccountFields(t *testing.T) {
+	scanPath := filepath.Join("..", "..", "resource", "templates", "scan.html")
+	raw, err := os.ReadFile(scanPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scanPath, err)
+	}
+	scan := string(raw)
+	for _, want := range []string{"function escapeHTML", "escapeHTML(name)", "escapeHTML(acc.openid)", "escapeHTML(acc.status)"} {
+		if !strings.Contains(scan, want) {
+			t.Fatalf("scan.html missing %q", want)
+		}
+	}
+	for _, rawInterpolation := range []string{"<b>${name}</b>", "openid：${acc.openid}", "状态：${acc.status}"} {
+		if strings.Contains(scan, rawInterpolation) {
+			t.Fatalf("scan.html still interpolates account fields unescaped: %q", rawInterpolation)
+		}
+	}
+
+	if strings.Contains(fallbackScanHTML, ".innerHTML") {
+		t.Fatalf("fallback scan page must not build HTML by string concatenation")
+	}
+	if !strings.Contains(fallbackScanHTML, "createElement('img')") {
+		t.Fatalf("fallback scan page must create the QR image as a DOM element")
+	}
+	if !strings.Contains(fallbackScanHTML, "textContent='添加成功: '") {
+		t.Fatalf("fallback scan page must render account name through textContent")
+	}
+}
+
+func TestLoginRejectsOversizedBody(t *testing.T) {
+	app := newTestApp(t, Config{AuthUser: "admin", AuthPassword: "s3cret"})
+	handler := app.Handler()
+	form := url.Values{
+		"username": {"admin"},
+		"password": {"s3cret"},
+		"pad":      {strings.Repeat("a", maxLoginBodyBytes)},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("oversized login status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/login?error=1" {
+		t.Fatalf("oversized login Location = %q, want /login?error=1", loc)
+	}
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == sessionCookieName && ck.Value != "" {
+			t.Fatalf("oversized login must not create a session cookie")
+		}
+	}
+}
+
+func TestLoginDelayHonorsRequestContext(t *testing.T) {
+	app := newTestApp(t, Config{AuthUser: "admin", AuthPassword: "s3cret"})
+	handler := app.Handler()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("username=admin&password=wrong"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	handler.ServeHTTP(rec, req)
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("canceled login delay took %v, want immediate return", elapsed)
 	}
 }
 

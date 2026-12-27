@@ -70,7 +70,9 @@ async function newQR(){
  document.getElementById('s').textContent='正在生成二维码';
  const r=await api('/qr',{method:'POST'});
  sid=r.session_id;
- document.getElementById('qr').innerHTML='<img alt="二维码" style="width:240px;height:240px" src="'+r.image_url+'">';
+ const img=document.createElement('img');
+ img.alt='二维码'; img.style.width='240px'; img.style.height='240px'; img.src=r.image_url;
+ const qr=document.getElementById('qr'); qr.textContent=''; qr.appendChild(img);
  document.getElementById('s').textContent='等待扫码';
  timer=setInterval(poll,1500);
 }

@@ -210,23 +210,58 @@ func (p *Pool) Invalidate(ctx context.Context, accountID int64, tcpProxy string)
 }
 
 func (p *Pool) run(ctx context.Context, loginBuffer string, accountID int64, tcpProxy string, op func(context.Context, WmpfSession) (map[string]any, error)) (map[string]any, error) {
-	effective := effectiveProxy(tcpProxy, p.cfg.TCPProxy)
-	st, err := p.state(ctx, loginBuffer, accountID, effective)
+	return p.runWith(ctx,
+		func(ctx context.Context, proxy string) (WmpfSession, error) {
+			return p.state(ctx, loginBuffer, accountID, proxy)
+		},
+		func(ctx context.Context, proxy string) error {
+			return p.Invalidate(ctx, accountID, proxy)
+		},
+		tcpProxy, op)
+}
+
+// retryableDirect reports whether an error is a transport-layer failure that
+// might succeed over a different path. Typed protocol/local errors are
+// verdicts about the attempt (rejected credentials, exhausted login budget,
+// stale session, cancelled caller), not the path; replaying them directly
+// would just provoke upstream OAuth a second time with the same inputs.
+func retryableDirect(err error) bool {
 	if err == nil {
-		res, err := op(ctx, st)
-		if err == nil || effective == "" || !p.cfg.TCPProxyFallbackDirect || errors.Is(err, ErrStaleSession) {
-			return res, err
-		}
-		_ = p.Invalidate(ctx, accountID, effective)
+		return false
 	}
-	if effective != "" && p.cfg.TCPProxyFallbackDirect {
-		st, err = p.state(ctx, loginBuffer, accountID, "")
-		if err != nil {
-			return nil, err
+	return !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, ErrAuthRejected) &&
+		!errors.Is(err, ErrStaleSession) &&
+		!errors.Is(err, ErrLoginBudgetExhausted)
+}
+
+// runWith is run with injectable state/invalidate so the proxy fallback
+// classification can be tested without a live upstream.
+func (p *Pool) runWith(
+	ctx context.Context,
+	state func(context.Context, string) (WmpfSession, error),
+	invalidate func(context.Context, string) error,
+	tcpProxy string,
+	op func(context.Context, WmpfSession) (map[string]any, error),
+) (map[string]any, error) {
+	effective := effectiveProxy(tcpProxy, p.cfg.TCPProxy)
+	st, err := state(ctx, effective)
+	if err == nil {
+		res, resErr := op(ctx, st)
+		if resErr == nil || effective == "" || !p.cfg.TCPProxyFallbackDirect || !retryableDirect(resErr) {
+			return res, resErr
 		}
-		return op(ctx, st)
+		err = resErr
+		_ = invalidate(ctx, effective)
+	} else if effective == "" || !p.cfg.TCPProxyFallbackDirect || !retryableDirect(err) {
+		return nil, err
 	}
-	return nil, err
+	st, err = state(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	return op(ctx, st)
 }
 
 func (p *Pool) state(ctx context.Context, loginBuffer string, accountID int64, tcpProxy string) (WmpfSession, error) {

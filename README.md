@@ -11,13 +11,15 @@
 ### Docker Compose（推荐）
 
 ```bash
+export YYB_AUTH_PASSWORD=$(openssl rand -hex 16)   # 或写入同目录 .env
 docker compose up -d
 ```
 
-镜像由 GitHub Actions 构建并发布到 GHCR（`linux/amd64` / `linux/arm64`）。启动后打开
-<http://127.0.0.1:8000/>，用 `docker-compose.yml` 中的 `YYB_AUTH_USER` /
-`YYB_AUTH_PASSWORD` 登录（默认 `admin` / `change-me-please`，**部署前务必修改**）。
-把 `YYB_AUTH_PASSWORD` 置空即可关闭鉴权。
+镜像由 GitHub Actions 构建并发布到 GHCR（`linux/amd64` / `linux/arm64`）。`YYB_AUTH_PASSWORD`
+为必填（未设置时 compose 直接报错退出）。启动后打开 <http://127.0.0.1:8000/>，用
+`YYB_AUTH_USER`（默认 `admin`）与 `YYB_AUTH_PASSWORD` 登录。compose 端口默认只发布到
+宿主机回环 `127.0.0.1`；需对外提供时把 `ports` 改成 `"8000:8000"`，并在前面加 HTTPS
+反向代理。
 
 数据（SQLite 数据库、二维码、头像）在命名卷 `yyb-resource` 中；若想直接访问文件，把
 `docker-compose.yml` 里的卷改成 `- ./data:/app/resource`。
@@ -39,13 +41,13 @@ go run ./cmd/yyb-go -host 127.0.0.1 -port 8000
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `-host` | — | `127.0.0.1` | 监听地址；容器内镜像默认 `0.0.0.0` |
+| `-host` | — | `127.0.0.1` | 监听地址；非回环地址必须同时设置登录密码（容器内镜像默认 `0.0.0.0`） |
 | `-port` | — | `8000` | 监听端口 |
 | `-resource-root` | — | `./resource` | 运行时资源目录 |
 | `-db` | — | `yyb.db` | SQLite 文件名（位于 `<resource-root>/db/`） |
 | `-tcp-proxy` | — | 空 | 出站 TCP 代理：`socks5://host:port` 或 `http-connect://host:port` |
 | `-auth-user` | `YYB_AUTH_USER` | `admin` | 控制台登录用户名 |
-| `-auth-password` | `YYB_AUTH_PASSWORD` | 空 | 登录密码；为空时**不启用鉴权** |
+| `-auth-password` | `YYB_AUTH_PASSWORD` | 空 | 登录密码；为空时不启用鉴权，但仅允许绑定回环地址监听，否则拒绝启动 |
 | `-cookie-secure` | `YYB_COOKIE_SECURE` | `false` | 会话 Cookie 加 `Secure` 标记；HTTPS 反向代理后部署时开启（直连 HTTPS 自动启用） |
 | — | `YYB_NOTIFY_CHANNEL` | 空 | 掉线通知渠道：`serverchan` / `pushplus` / `wecom` |
 | — | `YYB_NOTIFY_TOKEN` | 空 | 对应渠道的 SendKey / token / webhook key |
@@ -58,7 +60,9 @@ go run ./cmd/yyb-go -host 127.0.0.1 -port 8000
 
 ## 鉴权
 
-默认不鉴权，仅建议绑定 `127.0.0.1` 自用。对外暴露时设置 `YYB_AUTH_PASSWORD`：
+默认不设密码时仅允许绑定回环地址（`127.0.0.1` / `localhost` / `::1`）自用；监听
+`0.0.0.0` 等非回环地址必须设置 `YYB_AUTH_PASSWORD`，否则服务拒绝启动。Docker 镜像默认
+监听 `0.0.0.0`，因此必须提供密码。对外暴露时设置 `YYB_AUTH_PASSWORD`：
 
 - **浏览器**：打开首页会跳转 `/login`，登录后通过 HttpOnly、SameSite=Lax 的 Cookie
   维持会话（7 天，进程内存储，重启需重新登录）。`/logout` 退出。

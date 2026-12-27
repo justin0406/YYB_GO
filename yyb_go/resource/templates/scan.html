@@ -57,6 +57,14 @@
       }
       return isEnvelope ? d.data : d;
     }
+    function escapeHTML(value) {
+      return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+    }
     function setStatus(text, cls) { const s = $("status"); s.textContent = text; s.className = "status " + cls; }
     function stopTimers() { if (pollTimer) clearInterval(pollTimer); if (cdTimer) clearInterval(cdTimer); pollTimer = cdTimer = null; }
 
@@ -105,7 +113,7 @@
         setStatus("✓ 添加成功", "s-ok");
         const name = acc.nickname || acc.alias || acc.openid;
         $("accBox").style.display = "block";
-        $("accBox").innerHTML = `<div>账号：<b>${name}</b></div><div>openid：${acc.openid}</div><div>状态：${acc.status}</div>`;
+        $("accBox").innerHTML = `<div>账号：<b>${escapeHTML(name)}</b></div><div>openid：${escapeHTML(acc.openid)}</div><div>状态：${escapeHTML(acc.status)}</div>`;
         $("qrWrap").innerHTML = '<span style="color:#67c23a;font-size:48px">✓</span>';
       } catch (e) { setStatus("入库失败: " + JSON.stringify(e.data ?? e), "s-err"); }
     }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"sort"
@@ -22,6 +21,8 @@ const (
 	shortlinkDomain = "shortcloud.weixin.com"
 	protoMMTLS      = "mmtlsovertcp"
 	defaultUA       = "MicroMessenger Client"
+	// maxDNSResponseBytes caps the HTTPDNS response read.
+	maxDNSResponseBytes = 256 << 10
 )
 
 type Target struct {
@@ -72,7 +73,7 @@ func requestNewDNS(ctx context.Context, connectTo string, timeout time.Duration)
 	if _, err = conn.Write([]byte(req)); err != nil {
 		return 0, nil, "", err
 	}
-	raw, err := io.ReadAll(conn)
+	raw, err := readAllLimited(conn, maxDNSResponseBytes)
 	if err != nil {
 		return 0, nil, "", err
 	}

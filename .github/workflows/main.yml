@@ -13,6 +13,14 @@ env:
   # 镜像名：ghcr.io/你的用户名或组织/仓库名（小写）
   IMAGE_NAME: ${{ github.repository }}
 
+# 默认最小权限；build job 单独申请 packages: write
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-24.04

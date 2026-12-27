@@ -79,6 +79,13 @@ type App struct {
 
 	stopPurge chan struct{}
 	purgeDone chan struct{}
+
+	// ctx is cancelled by Close so background work (initial purge, keepalive,
+	// in-flight credential refreshes) stops promptly instead of holding Close.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// paceFn overrides Pool.Pace in tests; nil uses the real pacing gate.
+	paceFn func(context.Context, int64) error
 }
 
 const (
@@ -146,6 +153,7 @@ func NewApp(cfg Config) (*App, error) {
 	poolCfg.ShortlinkTimeout = cfg.RequestTimeout
 	poolCfg.TCPProxy = cfg.TCPProxy
 	pool := protocol.NewPool(poolCfg, db)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	app := &App{
 		cfg:          cfg,
 		resources:    res,
@@ -160,12 +168,15 @@ func NewApp(cfg Config) (*App, error) {
 		kaRetry:      map[int64]time.Time{},
 		stopPurge:    make(chan struct{}),
 		purgeDone:    make(chan struct{}),
+		ctx:          bgCtx,
+		cancel:       bgCancel,
 	}
 	app.startPurger()
 	return app, nil
 }
 
 func (a *App) Close() error {
+	a.cancel()
 	select {
 	case <-a.stopPurge:
 	default:
@@ -184,7 +195,7 @@ func (a *App) Close() error {
 // renewal — until Close.
 func (a *App) startPurger() {
 	purgeOnce := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 		defer cancel()
 		if n, err := a.db.PurgeExpiredSessions(ctx); err != nil {
 			log.Printf("purge expired sessions: %v", err)
@@ -197,14 +208,16 @@ func (a *App) startPurger() {
 		}
 	}
 	keepaliveOnce := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Minute)
 		defer cancel()
 		a.keepaliveTick(ctx)
 	}
-	purgeOnce()
-	keepaliveOnce()
 	go func() {
 		defer close(a.purgeDone)
+		// The first round runs in the background as well: NewApp must return
+		// before any keepalive network call so the listener starts immediately.
+		purgeOnce()
+		keepaliveOnce()
 		purge := time.NewTicker(time.Hour)
 		keepalive := time.NewTicker(a.cfg.KeepaliveInterval)
 		defer purge.Stop()
@@ -405,7 +418,15 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxLoginBodyBytes bounds the login form body: the form only carries
+// username, password and next.
+const maxLoginBodyBytes = 4 << 10
+
 func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
+	// /login is reachable without authentication; cap the body before
+	// ParseForm so an oversized urlencoded/multipart request cannot buffer
+	// megabytes of memory per unauthenticated connection.
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Redirect(w, r, "/login?error=1", http.StatusSeeOther)
 		return
@@ -421,8 +442,15 @@ func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
 	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.AuthPassword)) == 1
 	if !userOK || !passOK {
-		// Slow down brute force a little; the delay is constant per attempt.
-		time.Sleep(300 * time.Millisecond)
+		// Slow down brute force a little; the delay is constant per attempt
+		// and is abandoned as soon as the client disconnects.
+		timer := time.NewTimer(300 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
 		target := "/login?error=1"
 		if next != "/" {
 			target += "&next=" + url.QueryEscape(next)
@@ -540,16 +568,10 @@ func (a *App) handleQRRoot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	a.mu.Lock()
-	a.qrSessions[img.Session.ID] = img.Session
-	keep := make(map[string]bool, len(a.qrSessions))
-	for sid := range a.qrSessions {
-		keep[sid] = true
+	if err := a.storeQRImage(img.Session, img.ImageBytes); err != nil {
+		writeError(w, http.StatusInternalServerError, "write qr image: "+err.Error())
+		return
 	}
-	a.mu.Unlock()
-	path := a.resources.qrPath(img.Session.ID)
-	_ = os.WriteFile(path, img.ImageBytes, 0o644)
-	a.cleanupQR(keep)
 	out := map[string]any{
 		"session_id": img.Session.ID,
 		"status":     img.Session.Status,
@@ -945,6 +967,12 @@ func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) str
 		_ = a.db.SetAccountStatus(ctx, acc.ID, "unknown")
 		return "unknown"
 	}
+	// The refresh chain makes up to three upstream/OAuth calls; it must
+	// respect the same per-account pace as normal wxapp traffic.
+	if err := a.paceUpstream(ctx, acc.ID); err != nil {
+		log.Printf("refresh: account %d pacing refused: %v", acc.ID, err)
+		return "unknown"
+	}
 	creds := protocol.CredentialsFromMap(acc.Credentials)
 	result, err := a.qr.RefreshLoginBuffer(ctx, creds)
 	if err != nil {
@@ -1001,7 +1029,7 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	}
 	// Shape traffic per account before anything touches the upstream; a
 	// refusal here is a local 429 and never changes account state.
-	if err := a.pool.Pace(ctx, acc.ID); err != nil {
+	if err := a.paceUpstream(ctx, acc.ID); err != nil {
 		return nil, err
 	}
 	result, err := call(ctx, acc, appID, payload)
@@ -1014,6 +1042,10 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	log.Printf("wxapp: %s failed for account %d (%v); invalidating session", appID, acc.ID, err)
 	_ = a.db.InvalidateSession(ctx, acc.ID, a.cfg.TCPProxy)
 	if errors.Is(err, protocol.ErrStaleSession) {
+		// The retry is another upstream request: give it its own paced slot.
+		if err := a.paceUpstream(ctx, acc.ID); err != nil {
+			return nil, err
+		}
 		result, retryErr := call(ctx, acc, appID, payload)
 		if retryErr == nil {
 			log.Printf("wxapp: re-login retry for account %d recovered", acc.ID)
@@ -1045,7 +1077,19 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	if ferr == nil && fresh != nil {
 		acc = fresh
 	}
+	// The post-refresh call is another upstream request; pace it as well.
+	if err := a.paceUpstream(ctx, acc.ID); err != nil {
+		return nil, err
+	}
 	return call(ctx, acc, appID, payload)
+}
+
+// paceUpstream shapes upstream traffic per account. Overridable in tests.
+func (a *App) paceUpstream(ctx context.Context, accountID int64) error {
+	if a.paceFn != nil {
+		return a.paceFn(ctx, accountID)
+	}
+	return a.pool.Pace(ctx, accountID)
 }
 
 func (a *App) invokeGetCode(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any) (map[string]any, error) {
@@ -1162,13 +1206,43 @@ func (a *App) pruneQR() {
 	}
 }
 
-func (a *App) cleanupQR(keep map[string]bool) {
+// storeQRImage registers a QR session and writes its image. A failed write
+// rolls the registration back so the session is not advertised without an
+// image; orphaned images are then aged out by cleanupQR.
+func (a *App) storeQRImage(sess *qr.Session, data []byte) error {
+	a.mu.Lock()
+	a.qrSessions[sess.ID] = sess
+	a.mu.Unlock()
+	if err := os.WriteFile(a.resources.qrPath(sess.ID), data, 0o644); err != nil {
+		a.mu.Lock()
+		delete(a.qrSessions, sess.ID)
+		a.mu.Unlock()
+		return err
+	}
+	a.cleanupQR()
+	return nil
+}
+
+// cleanupQR removes orphaned QR image files older than the QR session TTL.
+// A file still referenced by qrSessions is never deleted (membership is
+// re-checked under the lock), and fresh files are left alone so a concurrent
+// POST /qr cannot lose its image to another request's cleanup.
+func (a *App) cleanupQR() {
 	files, _ := filepath.Glob(filepath.Join(a.resources.QR, "*.jpg"))
+	now := time.Now()
 	for _, f := range files {
 		sid := strings.TrimSuffix(filepath.Base(f), ".jpg")
-		if !keep[sid] {
-			_ = os.Remove(f)
+		a.mu.Lock()
+		_, live := a.qrSessions[sid]
+		a.mu.Unlock()
+		if live {
+			continue
 		}
+		info, err := os.Stat(f)
+		if err != nil || now.Sub(info.ModTime()) < a.cfg.QRSessionTTL {
+			continue
+		}
+		_ = os.Remove(f)
 	}
 }
 

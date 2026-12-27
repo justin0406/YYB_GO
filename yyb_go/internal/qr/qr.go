@@ -29,6 +29,10 @@ const (
 	longPollBase = "https://long.open.weixin.qq.com/connect/l/qrconnect"
 	// longPollWait is how long the upstream long poll is allowed to block.
 	longPollWait = 35 * time.Second
+	// Response size caps for upstream OAuth pages, QR images and long polls.
+	maxQRPageBytes   = 512 << 10
+	maxQRImageBytes  = 512 << 10
+	maxLongPollBytes = 64 << 10
 )
 
 var (
@@ -108,7 +112,10 @@ func (c *Client) CreateSession(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readAllLimited(resp.Body, maxQRPageBytes)
+	if err != nil {
+		return nil, err
+	}
 	m := uuidRE.FindStringSubmatch(string(body))
 	if len(m) < 2 {
 		return nil, fmt.Errorf("failed to parse WeChat QR uuid")
@@ -142,7 +149,7 @@ func (c *Client) FetchQRCodeImage(ctx context.Context, sess *Session) ([]byte, e
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("QR image HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	return readAllLimited(resp.Body, maxQRImageBytes)
 }
 
 func (c *Client) PollQRCode(ctx context.Context, sess *Session) (PollResult, error) {
@@ -175,7 +182,10 @@ func (c *Client) PollQRCode(ctx context.Context, sess *Session) (PollResult, err
 		return PollResult{}, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readAllLimited(resp.Body, maxLongPollBytes)
+	if err != nil {
+		return PollResult{}, err
+	}
 	text := string(body)
 	errcode, code := parsePoll(text)
 	switch {
@@ -304,6 +314,19 @@ func defaultString(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// readAllLimited reads r up to max bytes and errors if the response is larger,
+// so an oversized upstream reply cannot exhaust memory.
+func readAllLimited(r io.Reader, max int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("response exceeds %d bytes", max)
+	}
+	return b, nil
 }
 
 func randomHex(n int) (string, error) {

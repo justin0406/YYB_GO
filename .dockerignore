@@ -1,0 +1,9 @@
+.git
+.github
+.DS_Store
+*.md
+docker-compose.yml
+**/*_test.go
+yyb_go/resource/db
+yyb_go/resource/qr
+yyb_go/resource/avatars

@@ -1,15 +1,16 @@
 # YYB_GO 服务编排
 #
 # 用法：
-#   1. 生成登录密码：  openssl rand -hex 16
-#   2. 把密码填到下面的 YYB_AUTH_PASSWORD（用户名默认 admin，可改）
-#   3. 启动：          docker compose up -d
+#   1. 生成并设置登录密码（或写入同目录 .env）：
+#      export YYB_AUTH_PASSWORD=$(openssl rand -hex 16)
+#   2. 启动：          docker compose up -d
 #      更新镜像：      docker compose pull && docker compose up -d
-#   4. 浏览器打开：    http://<host>:8000/  → 跳转登录页，登录后即可使用
-#      接口文档：      http://<host>:8000/docs
+#   3. 浏览器打开：    http://127.0.0.1:8000/  → 跳转登录页，登录后即可使用
+#      接口文档：      http://127.0.0.1:8000/docs
 #
 # 程序化调用（脚本/curl）用 Authorization: Bearer <密码> 代替 Cookie。
-# 不设置 YYB_AUTH_PASSWORD 时 /qr /accounts /wxapp 完全不设防，务必修改！
+# 未设置 YYB_AUTH_PASSWORD 时 compose 直接报错（服务监听 0.0.0.0，必须鉴权）。
+# 端口默认只发布到宿主机回环 127.0.0.1；需对外暴露时改为 "8000:8000" 并配 HTTPS 反代。
 
 services:
   yyb-go:
@@ -25,11 +26,12 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
-      # 对外暴露；仅本机使用可改成 "127.0.0.1:8000:8000"
-      - "8000:8000"
+      # 默认仅本机回环可访问；对外暴露请改成 "8000:8000" 并配 HTTPS 反向代理
+      - "127.0.0.1:8000:8000"
     environment:
       YYB_AUTH_USER: "admin" # 登录用户名
-      YYB_AUTH_PASSWORD: "change-me-please" # 必改：openssl rand -hex 16
+      # 必填：启动前 export YYB_AUTH_PASSWORD=$(openssl rand -hex 16) 或写入 .env
+      YYB_AUTH_PASSWORD: "${YYB_AUTH_PASSWORD:?set YYB_AUTH_PASSWORD (e.g. openssl rand -hex 16)}"
       # 掉线通知（可选）：账号授权被微信拒绝时推一次，按授权去重
       # YYB_NOTIFY_CHANNEL: "serverchan"  # serverchan / pushplus / wecom
       # YYB_NOTIFY_TOKEN: "SCTxxxxx"      # 对应渠道的 SendKey / token / webhook key
