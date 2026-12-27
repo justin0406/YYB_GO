@@ -1,5 +1,8 @@
 package httpapi
 
+// openAPISpec is the rendered OpenAPI document served at /openapi.json.
+var openAPISpec = newOpenAPISpec()
+
 func newOpenAPISpec() map[string]any {
 	return map[string]any{
 		"openapi": "3.0.3",

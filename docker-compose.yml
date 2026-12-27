@@ -37,9 +37,11 @@ services:
       # YYB_NOTIFY_TOKEN: "SCTxxxxx"      # 对应渠道的 SendKey / token / webhook key
       TZ: Asia/Shanghai
     volumes:
-      # SQLite 数据库（resource/db/yyb.db）、二维码、头像都在这个卷里；
-      # 想绑定宿主机目录可改为 - ./resource:/app/resource
-      - yyb-resource:/app/resource
+      # SQLite 数据库（data/db/yyb.db）、二维码、头像都在这个卷里；页面模板已内嵌进
+      # 二进制，不放在卷里（升级镜像后立即生效）。卷名沿用 yyb-resource 并把挂载点
+      # 从旧的 /app/resource 改到 /app/data，已有卷内 db/、qr/、avatars/ 结构不变，
+      # 升级不丢数据。想绑定宿主机目录可改为 - ./data:/app/data
+      - yyb-resource:/app/data
     healthcheck:
       # 注意：必须显式用 bash —— debian-slim 的 /bin/sh 是 dash，不支持 /dev/tcp
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]

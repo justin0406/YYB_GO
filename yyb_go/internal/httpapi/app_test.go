@@ -17,6 +17,7 @@ import (
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
+	embedded "yyb_go/resource"
 )
 
 func TestStoreQRImageRollsBackOnWriteError(t *testing.T) {
@@ -558,10 +559,9 @@ func TestNewAppDoesNotBlockOnInitialKeepalive(t *testing.T) {
 }
 
 func TestScanPagesEscapeAccountFields(t *testing.T) {
-	scanPath := filepath.Join("..", "..", "resource", "templates", "scan.html")
-	raw, err := os.ReadFile(scanPath)
+	raw, err := embedded.Templates.ReadFile("templates/scan.html")
 	if err != nil {
-		t.Fatalf("read %s: %v", scanPath, err)
+		t.Fatalf("read embedded scan.html: %v", err)
 	}
 	scan := string(raw)
 	for _, want := range []string{"function escapeHTML", "escapeHTML(name)", "escapeHTML(acc.openid)", "escapeHTML(acc.status)"} {
@@ -574,21 +574,46 @@ func TestScanPagesEscapeAccountFields(t *testing.T) {
 			t.Fatalf("scan.html still interpolates account fields unescaped: %q", rawInterpolation)
 		}
 	}
-
 	if strings.Contains(scan, "setInterval(poll") || !strings.Contains(scan, "setTimeout") {
 		t.Fatalf("scan.html must poll serially with setTimeout instead of overlapping setInterval")
 	}
-	if strings.Contains(fallbackScanHTML, "setInterval(poll") || !strings.Contains(fallbackScanHTML, "setTimeout") {
-		t.Fatalf("fallback scan page must poll serially with setTimeout")
+	if strings.Contains(scan, ".innerHTML = `<div>账号：<b>${name}") {
+		t.Fatalf("scan.html still builds the account box unescaped")
 	}
-	if strings.Contains(fallbackScanHTML, ".innerHTML") {
-		t.Fatalf("fallback scan page must not build HTML by string concatenation")
+}
+
+func TestEmbeddedTemplatesIgnoreStaleDiskCopy(t *testing.T) {
+	app := newTestApp(t, Config{})
+	// Simulate an upgraded container whose old data volume still carries a
+	// stale templates directory.
+	staleDir := filepath.Join(app.resources.Root, "templates")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatalf("mkdir stale templates: %v", err)
 	}
-	if !strings.Contains(fallbackScanHTML, "createElement('img')") {
-		t.Fatalf("fallback scan page must create the QR image as a DOM element")
+	if err := os.WriteFile(filepath.Join(staleDir, "scan.html"), []byte("STALE-DISK-TEMPLATE"), 0o600); err != nil {
+		t.Fatalf("write stale template: %v", err)
 	}
-	if !strings.Contains(fallbackScanHTML, "textContent='添加成功: '") {
-		t.Fatalf("fallback scan page must render account name through textContent")
+	handler := app.Handler()
+	for _, tc := range []struct{ path, want string }{
+		{"/", "YYB"},
+		{"/scan", "扫码添加账号"},
+		{"/login", "登录"},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+			t.Fatalf("GET %s Content-Type = %q, want text/html", tc.path, ct)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, tc.want) {
+			t.Fatalf("GET %s body does not look like the embedded template", tc.path)
+		}
+		if strings.Contains(body, "STALE-DISK-TEMPLATE") {
+			t.Fatalf("GET %s served a stale template from the data directory", tc.path)
+		}
 	}
 }
 

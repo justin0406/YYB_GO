@@ -21,8 +21,9 @@ docker compose up -d
 宿主机回环 `127.0.0.1`；需对外提供时把 `ports` 改成 `"8000:8000"`，并在前面加 HTTPS
 反向代理。
 
-数据（SQLite 数据库、二维码、头像）在命名卷 `yyb-resource` 中；若想直接访问文件，把
-`docker-compose.yml` 里的卷改成 `- ./data:/app/resource`。
+数据（SQLite 数据库、二维码、头像）在命名卷 `yyb-resource` 中（容器内挂载到
+`/app/data`，沿用旧卷名以兼容升级）；若想直接访问文件，把 `docker-compose.yml` 里的卷
+改成 `- ./data:/app/data`。页面模板已内嵌进二进制，升级镜像立即生效，不依赖卷内文件。
 
 ### 源码运行
 
@@ -33,7 +34,8 @@ cd yyb_go
 go run ./cmd/yyb-go -host 127.0.0.1 -port 8000
 ```
 
-运行时目录默认是 `./resource`，首次启动会自动创建 `db/`、`qr/`、`avatars/` 等子目录。
+运行时数据目录默认是 `./resource`，首次启动会自动创建 `db/`、`qr/`、`avatars/` 等子目录；
+页面模板内嵌在二进制中，不从磁盘读取。
 
 ## 配置
 
@@ -43,7 +45,7 @@ go run ./cmd/yyb-go -host 127.0.0.1 -port 8000
 | --- | --- | --- | --- |
 | `-host` | — | `127.0.0.1` | 监听地址；非回环地址必须同时设置登录密码（容器内镜像默认 `0.0.0.0`） |
 | `-port` | — | `8000` | 监听端口 |
-| `-resource-root` | — | `./resource` | 运行时资源目录 |
+| `-resource-root` | — | `./resource` | 运行时数据目录（数据库/二维码/头像；模板已内嵌） |
 | `-db` | — | `yyb.db` | SQLite 文件名（位于 `<resource-root>/db/`） |
 | `-tcp-proxy` | — | 空 | 出站 TCP 代理：`socks5://host:port` 或 `http-connect://host:port` |
 | `-auth-user` | `YYB_AUTH_USER` | `admin` | 控制台登录用户名 |

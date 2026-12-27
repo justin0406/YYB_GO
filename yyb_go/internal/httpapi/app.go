@@ -28,6 +28,7 @@ import (
 	"yyb_go/internal/protocol"
 	"yyb_go/internal/qr"
 	"yyb_go/internal/store"
+	embedded "yyb_go/resource"
 )
 
 type Config struct {
@@ -287,7 +288,6 @@ func (a *App) Handler() http.Handler {
 	router.Any("/health", func(c *gin.Context) {
 		writeJSON(c.Writer, http.StatusOK, gin.H{"ok": true})
 	})
-	router.StaticFS("/static", http.Dir(a.resources.Static))
 	router.Any("/qr", gin.WrapF(a.handleQRRoot))
 	router.Any("/qr/*path", gin.WrapF(a.handleQR))
 	router.Any("/accounts", gin.WrapF(a.handleAccountsRoot))
@@ -423,7 +423,7 @@ func (a *App) pruneSessionsLocked() {
 func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		serveFileOrText(w, r, filepath.Join(a.resources.Templates, "login.html"), fallbackLoginHTML)
+		serveTemplate(w, "login.html")
 	case http.MethodPost:
 		a.doLogin(w, r)
 	default:
@@ -545,7 +545,7 @@ func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	serveFileOrText(w, r, filepath.Join(a.resources.Templates, "index.html"), fallbackIndexHTML)
+	serveTemplate(w, "index.html")
 }
 
 func (a *App) handleScan(w http.ResponseWriter, r *http.Request) {
@@ -553,7 +553,7 @@ func (a *App) handleScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	serveFileOrText(w, r, filepath.Join(a.resources.Templates, "scan.html"), fallbackScanHTML)
+	serveTemplate(w, "scan.html")
 }
 
 func (a *App) handleDocs(w http.ResponseWriter, r *http.Request) {
@@ -1347,13 +1347,17 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 	})
 }
 
-func serveFileOrText(w http.ResponseWriter, r *http.Request, path, fallback string) {
-	if _, err := os.Stat(path); err == nil {
-		http.ServeFile(w, r, path)
+// serveTemplate writes an HTML template embedded in the binary. Templates are
+// never read from the runtime data directory: an upgraded image always serves
+// the pages it was built with, regardless of what an old volume contains.
+func serveTemplate(w http.ResponseWriter, name string) {
+	data, err := embedded.Templates.ReadFile("templates/" + name)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "embedded template missing: "+name)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(fallback))
+	_, _ = w.Write(data)
 }
 
 func stringFromAny(v any) string {
