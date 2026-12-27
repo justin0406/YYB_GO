@@ -313,6 +313,7 @@ func TestInvokeWXAppExpiredShortCircuit(t *testing.T) {
 
 func TestInvokeWXAppErrorClassification(t *testing.T) {
 	app := newTestApp(t, Config{})
+	app.paceFn = func(context.Context, int64) error { return nil }
 	ctx := context.Background()
 	acc, err := app.db.UpsertAccount(ctx, "openid-classify", "buffer", nil, nil, nil, nil, nil, nil)
 	if err != nil {
@@ -374,6 +375,96 @@ func TestJSONBodyOverLimitIsRejected(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversized JSON body status = %d, want 400", rec.Code)
+	}
+}
+
+func TestInvokeWXAppPacesEveryUpstreamStep(t *testing.T) {
+	ctx := context.Background()
+
+	// stale -> retry succeeds: entry and retry each take a paced slot.
+	app := newTestApp(t, Config{})
+	app.paceFn = func(context.Context, int64) error { return nil }
+	acc, err := app.db.UpsertAccount(ctx, "openid-pace-1", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	var events []string
+	app.paceFn = func(context.Context, int64) error {
+		events = append(events, "pace")
+		return nil
+	}
+	calls := 0
+	_, err = app.invokeWXApp(ctx, acc, "wxapp", nil, func(context.Context, *store.WechatAccount, string, map[string]any) (map[string]any, error) {
+		calls++
+		events = append(events, "call")
+		if calls == 1 {
+			return nil, fmt.Errorf("stale: %w", protocol.ErrStaleSession)
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	if err != nil {
+		t.Fatalf("invokeWXApp() error = %v", err)
+	}
+	if got := strings.Join(events, ","); got != "pace,call,pace,call" {
+		t.Fatalf("events = %s, want pace,call,pace,call", got)
+	}
+
+	// stale -> auth rejected -> forced refresh: the refresh takes its own slot.
+	app2 := newTestApp(t, Config{})
+	// Credentials without a refresh token make the refresh fail locally
+	// (ErrAuthRejected -> expired) without touching the network.
+	acc2, err := app2.db.UpsertAccount(ctx, "openid-pace-2", "buffer", nil, nil, nil, nil,
+		map[string]any{"openid": "openid-pace-2", "accesstoken": "tok"}, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	events = nil
+	app2.paceFn = func(context.Context, int64) error {
+		events = append(events, "pace")
+		return nil
+	}
+	calls = 0
+	_, err = app2.invokeWXApp(ctx, acc2, "wxapp", nil, func(context.Context, *store.WechatAccount, string, map[string]any) (map[string]any, error) {
+		calls++
+		events = append(events, "call")
+		if calls == 1 {
+			return nil, fmt.Errorf("stale: %w", protocol.ErrStaleSession)
+		}
+		return nil, fmt.Errorf("rejected: %w", protocol.ErrAuthRejected)
+	})
+	var expiredErr accountExpiredError
+	if !errors.As(err, &expiredErr) {
+		t.Fatalf("invokeWXApp() error = %v, want accountExpiredError", err)
+	}
+	if got := strings.Join(events, ","); got != "pace,call,pace,call,pace" {
+		t.Fatalf("events = %s, want pace,call,pace,call,pace", got)
+	}
+
+	// A pacing refusal before the stale retry returns 429-class error without
+	// issuing the retry.
+	app3 := newTestApp(t, Config{})
+	acc3, err := app3.db.UpsertAccount(ctx, "openid-pace-3", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	paceCalls := 0
+	app3.paceFn = func(context.Context, int64) error {
+		paceCalls++
+		if paceCalls > 1 {
+			return fmt.Errorf("%w: queue full", protocol.ErrPacingRefused)
+		}
+		return nil
+	}
+	calls = 0
+	_, err = app3.invokeWXApp(ctx, acc3, "wxapp", nil, func(context.Context, *store.WechatAccount, string, map[string]any) (map[string]any, error) {
+		calls++
+		return nil, fmt.Errorf("stale: %w", protocol.ErrStaleSession)
+	})
+	if !errors.Is(err, protocol.ErrPacingRefused) {
+		t.Fatalf("invokeWXApp() error = %v, want ErrPacingRefused", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 (retry refused before reaching upstream)", calls)
 	}
 }
 

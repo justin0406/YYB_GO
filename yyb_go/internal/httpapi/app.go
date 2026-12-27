@@ -84,6 +84,8 @@ type App struct {
 	// in-flight credential refreshes) stops promptly instead of holding Close.
 	ctx    context.Context
 	cancel context.CancelFunc
+	// paceFn overrides Pool.Pace in tests; nil uses the real pacing gate.
+	paceFn func(context.Context, int64) error
 }
 
 const (
@@ -956,6 +958,12 @@ func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) str
 		_ = a.db.SetAccountStatus(ctx, acc.ID, "unknown")
 		return "unknown"
 	}
+	// The refresh chain makes up to three upstream/OAuth calls; it must
+	// respect the same per-account pace as normal wxapp traffic.
+	if err := a.paceUpstream(ctx, acc.ID); err != nil {
+		log.Printf("refresh: account %d pacing refused: %v", acc.ID, err)
+		return "unknown"
+	}
 	creds := protocol.CredentialsFromMap(acc.Credentials)
 	result, err := a.qr.RefreshLoginBuffer(ctx, creds)
 	if err != nil {
@@ -1012,7 +1020,7 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	}
 	// Shape traffic per account before anything touches the upstream; a
 	// refusal here is a local 429 and never changes account state.
-	if err := a.pool.Pace(ctx, acc.ID); err != nil {
+	if err := a.paceUpstream(ctx, acc.ID); err != nil {
 		return nil, err
 	}
 	result, err := call(ctx, acc, appID, payload)
@@ -1025,6 +1033,10 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	log.Printf("wxapp: %s failed for account %d (%v); invalidating session", appID, acc.ID, err)
 	_ = a.db.InvalidateSession(ctx, acc.ID, a.cfg.TCPProxy)
 	if errors.Is(err, protocol.ErrStaleSession) {
+		// The retry is another upstream request: give it its own paced slot.
+		if err := a.paceUpstream(ctx, acc.ID); err != nil {
+			return nil, err
+		}
 		result, retryErr := call(ctx, acc, appID, payload)
 		if retryErr == nil {
 			log.Printf("wxapp: re-login retry for account %d recovered", acc.ID)
@@ -1056,7 +1068,19 @@ func (a *App) invokeWXApp(ctx context.Context, acc *store.WechatAccount, appID s
 	if ferr == nil && fresh != nil {
 		acc = fresh
 	}
+	// The post-refresh call is another upstream request; pace it as well.
+	if err := a.paceUpstream(ctx, acc.ID); err != nil {
+		return nil, err
+	}
 	return call(ctx, acc, appID, payload)
+}
+
+// paceUpstream shapes upstream traffic per account. Overridable in tests.
+func (a *App) paceUpstream(ctx context.Context, accountID int64) error {
+	if a.paceFn != nil {
+		return a.paceFn(ctx, accountID)
+	}
+	return a.pool.Pace(ctx, accountID)
 }
 
 func (a *App) invokeGetCode(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any) (map[string]any, error) {
