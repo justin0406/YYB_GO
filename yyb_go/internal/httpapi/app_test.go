@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -505,6 +507,35 @@ func TestNewAppDoesNotBlockOnInitialKeepalive(t *testing.T) {
 	case <-closed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Close() did not cancel the in-flight keepalive within 3s")
+	}
+}
+
+func TestScanPagesEscapeAccountFields(t *testing.T) {
+	scanPath := filepath.Join("..", "..", "resource", "templates", "scan.html")
+	raw, err := os.ReadFile(scanPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scanPath, err)
+	}
+	scan := string(raw)
+	for _, want := range []string{"function escapeHTML", "escapeHTML(name)", "escapeHTML(acc.openid)", "escapeHTML(acc.status)"} {
+		if !strings.Contains(scan, want) {
+			t.Fatalf("scan.html missing %q", want)
+		}
+	}
+	for _, rawInterpolation := range []string{"<b>${name}</b>", "openid：${acc.openid}", "状态：${acc.status}"} {
+		if strings.Contains(scan, rawInterpolation) {
+			t.Fatalf("scan.html still interpolates account fields unescaped: %q", rawInterpolation)
+		}
+	}
+
+	if strings.Contains(fallbackScanHTML, ".innerHTML") {
+		t.Fatalf("fallback scan page must not build HTML by string concatenation")
+	}
+	if !strings.Contains(fallbackScanHTML, "createElement('img')") {
+		t.Fatalf("fallback scan page must create the QR image as a DOM element")
+	}
+	if !strings.Contains(fallbackScanHTML, "textContent='添加成功: '") {
+		t.Fatalf("fallback scan page must render account name through textContent")
 	}
 }
 
