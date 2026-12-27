@@ -418,7 +418,15 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// maxLoginBodyBytes bounds the login form body: the form only carries
+// username, password and next.
+const maxLoginBodyBytes = 4 << 10
+
 func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
+	// /login is reachable without authentication; cap the body before
+	// ParseForm so an oversized urlencoded/multipart request cannot buffer
+	// megabytes of memory per unauthenticated connection.
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Redirect(w, r, "/login?error=1", http.StatusSeeOther)
 		return
@@ -434,8 +442,15 @@ func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
 	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(a.cfg.AuthPassword)) == 1
 	if !userOK || !passOK {
-		// Slow down brute force a little; the delay is constant per attempt.
-		time.Sleep(300 * time.Millisecond)
+		// Slow down brute force a little; the delay is constant per attempt
+		// and is abandoned as soon as the client disconnects.
+		timer := time.NewTimer(300 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
 		target := "/login?error=1"
 		if next != "/" {
 			target += "&next=" + url.QueryEscape(next)

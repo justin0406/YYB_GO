@@ -508,6 +508,47 @@ func TestNewAppDoesNotBlockOnInitialKeepalive(t *testing.T) {
 	}
 }
 
+func TestLoginRejectsOversizedBody(t *testing.T) {
+	app := newTestApp(t, Config{AuthUser: "admin", AuthPassword: "s3cret"})
+	handler := app.Handler()
+	form := url.Values{
+		"username": {"admin"},
+		"password": {"s3cret"},
+		"pad":      {strings.Repeat("a", maxLoginBodyBytes)},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("oversized login status = %d, want 303", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/login?error=1" {
+		t.Fatalf("oversized login Location = %q, want /login?error=1", loc)
+	}
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == sessionCookieName && ck.Value != "" {
+			t.Fatalf("oversized login must not create a session cookie")
+		}
+	}
+}
+
+func TestLoginDelayHonorsRequestContext(t *testing.T) {
+	app := newTestApp(t, Config{AuthUser: "admin", AuthPassword: "s3cret"})
+	handler := app.Handler()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("username=admin&password=wrong"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	handler.ServeHTTP(rec, req)
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("canceled login delay took %v, want immediate return", elapsed)
+	}
+}
+
 func TestSessionCookieSecureFollowsConfig(t *testing.T) {
 	login := func(t *testing.T, cfg Config) *http.Cookie {
 		t.Helper()
