@@ -162,8 +162,6 @@ func buildPSKClientHello(clientRandom []byte, timestamp uint32, ticketEntry []by
 }
 
 type serverHello struct {
-	ServerRandom []byte
-	Cipher       uint16
 	ServerGroup  uint32
 	ServerPubKey []byte
 }
@@ -173,18 +171,15 @@ func parseServerHello(body []byte) (serverHello, error) {
 		return serverHello{}, fmt.Errorf("ServerHello too short")
 	}
 	o := 0
-	o += 2
-	cipher := binary.BigEndian.Uint16(body[o : o+2])
-	o += 2
-	random := append([]byte(nil), body[o:o+32]...)
-	o += 32
+	o += 4  // legacy version + cipher suite
+	o += 32 // server random (not used for key derivation)
 	extLen := int(binary.BigEndian.Uint32(body[o : o+4]))
 	o += 4
 	if o+extLen > len(body) {
 		return serverHello{}, fmt.Errorf("ServerHello extension truncated")
 	}
 	ext := body[o : o+extLen]
-	out := serverHello{ServerRandom: random, Cipher: cipher, ServerGroup: groupSecP256R1}
+	out := serverHello{ServerGroup: groupSecP256R1}
 	if len(ext) > 0 && ext[0] == extKeyShare {
 		eo := 1
 		if eo+4 > len(ext) {

@@ -294,8 +294,7 @@ func TestHandlerRequiresLogin(t *testing.T) {
 }
 
 func TestWXAppAppIDPolicy(t *testing.T) {
-	t.Setenv("YYB_CODE_DENY_APPIDS", "wxdeadbeefcafe")
-	app := newTestApp(t, Config{})
+	app := newTestApp(t, Config{CodeDenyAppIDs: "wxdeadbeefcafe"})
 
 	post := func(a *App, appid string) *httptest.ResponseRecorder {
 		body := `{"ref":"1","app_id":"` + appid + `"}`
@@ -326,8 +325,7 @@ func TestWXAppAppIDPolicy(t *testing.T) {
 	}
 
 	// An explicit allow lifts even the built-in refusal.
-	t.Setenv("YYB_CODE_ALLOW_APPIDS", "wx5cd60c5d4817a188")
-	allowed := newTestApp(t, Config{})
+	allowed := newTestApp(t, Config{CodeAllowAppIDs: "wx5cd60c5d4817a188"})
 	if rec := post(allowed, "wx5cd60c5d4817a188"); rec.Code != http.StatusNotFound {
 		t.Fatalf("allowed appid status = %d, want 404 (policy must not block it)", rec.Code)
 	}

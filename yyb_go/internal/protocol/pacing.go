@@ -52,6 +52,13 @@ func (g *pacingGate) reserve(accountID int64, minGap, maxWait time.Duration) (wa
 	return wait, true
 }
 
+// forget drops the pacing slot for an account that no longer exists.
+func (g *pacingGate) forget(accountID int64) {
+	g.mu.Lock()
+	delete(g.next, accountID)
+	g.mu.Unlock()
+}
+
 // PacingRefusedError is returned when the per-account queue is full. It wraps
 // ErrPacingRefused and carries the actual wait until the reserved slot so the
 // HTTP layer can send an accurate Retry-After header.

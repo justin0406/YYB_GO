@@ -198,16 +198,7 @@ func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "create session: "+err.Error())
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    token,
-		Path:     "/",
-		MaxAge:   int(sessionLifetime.Seconds()),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		// 直接 HTTPS 自动启用；反向代理场景由 CookieSecure 配置显式开启
-		Secure: a.cfg.CookieSecure || r.TLS != nil,
-	})
+	a.setSessionCookie(w, r, token, int(sessionLifetime.Seconds()))
 	target := next
 	if target == "" {
 		target = "/"
@@ -221,16 +212,23 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.dropSession(r)
+	a.setSessionCookie(w, r, "", -1)
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// setSessionCookie writes the browser session cookie with the shared
+// attributes. A negative maxAge clears it. Secure follows direct HTTPS
+// automatically; reverse-proxy deployments opt in via CookieSecure.
+func (a *App) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
-		Value:    "",
+		Value:    value,
 		Path:     "/",
-		MaxAge:   -1,
+		MaxAge:   maxAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Secure:   a.cfg.CookieSecure || r.TLS != nil,
 	})
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
 // sanitizeNext only allows same-site redirect targets: an absolute path that

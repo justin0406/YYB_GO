@@ -38,6 +38,12 @@ type Config struct {
 	// channel disables notifications.
 	NotifyChannel string
 	NotifyToken   string
+	// CodeAllowAppIDs / CodeDenyAppIDs configure the AppID policy: comma or
+	// whitespace separated AppID lists (env: YYB_CODE_ALLOW_APPIDS /
+	// YYB_CODE_DENY_APPIDS). Denied entries are refused before any upstream
+	// call; allowed entries lift the built-in website-app denial.
+	CodeAllowAppIDs string
+	CodeDenyAppIDs  string
 	// CookieSecure marks the session cookie Secure. Direct HTTPS is detected
 	// automatically; set this when serving behind an HTTPS reverse proxy.
 	CookieSecure bool
@@ -154,7 +160,7 @@ func NewApp(cfg Config) (*App, error) {
 		db:           db,
 		pool:         pool,
 		qr:           qr.NewClient(cfg.RequestTimeout),
-		appIDs:       newAppIDPolicy(),
+		appIDs:       newAppIDPolicy(cfg.CodeAllowAppIDs, cfg.CodeDenyAppIDs),
 		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken),
 		loginLimiter: newLoginLimiter(),
 		qrSessions:   map[string]*qr.Session{},

@@ -39,8 +39,10 @@ func (a *App) handleAccountsRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		// Sessions cascade with the row; drop the in-memory breaker state too.
-		a.pool.CircuitForget(acc.ID)
+		// Sessions cascade with the row; drop the in-memory protocol and
+		// per-account bookkeeping state too.
+		a.pool.Forget(acc.ID)
+		a.forgetAccountState(acc.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": acc.ID, "openid": acc.OpenID})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -117,6 +119,17 @@ func (a *App) handleAccountResync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, updated.Public())
+}
+
+// forgetAccountState releases per-account refresh and retry bookkeeping once
+// the account row is gone.
+func (a *App) forgetAccountState(id int64) {
+	a.refreshMu.Lock()
+	delete(a.refreshLocks, id)
+	a.refreshMu.Unlock()
+	a.kaMu.Lock()
+	delete(a.kaRetry, id)
+	a.kaMu.Unlock()
 }
 
 type accountRefIn struct {
