@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -30,8 +31,11 @@ func main() {
 	user := firstNonEmpty(strings.TrimSpace(*authUser), strings.TrimSpace(os.Getenv("YYB_AUTH_USER")), "admin")
 	password := firstNonEmpty(strings.TrimSpace(*authPassword), strings.TrimSpace(os.Getenv("YYB_AUTH_PASSWORD")))
 	secureCookie := *cookieSecure || envIsTruthy(os.Getenv("YYB_COOKIE_SECURE"))
+	if err := validateListenAuth(*host, password); err != nil {
+		log.Fatal(err)
+	}
 	if password == "" {
-		log.Printf("WARNING: no login password configured; /qr, /accounts and /wxapp are UNPROTECTED. Set -auth-password or YYB_AUTH_PASSWORD when exposing this service beyond localhost.")
+		log.Printf("WARNING: no login password configured; /qr, /accounts and /wxapp are UNPROTECTED. Bound to loopback only; set -auth-password or YYB_AUTH_PASSWORD before exposing this service.")
 	}
 
 	notifyChannel := strings.TrimSpace(os.Getenv("YYB_NOTIFY_CHANNEL"))
@@ -93,6 +97,25 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+}
+
+// validateListenAuth refuses to expose the unauthenticated API on a
+// non-loopback interface: without a password, anyone reaching the listener
+// could drive the bound WeChat accounts.
+func validateListenAuth(host, password string) error {
+	if password != "" || isLoopbackHost(host) {
+		return nil
+	}
+	return fmt.Errorf("refusing to listen on non-loopback host %q without a login password; set -auth-password or YYB_AUTH_PASSWORD", host)
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func firstNonEmpty(values ...string) string {
