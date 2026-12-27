@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 )
+
+// maxShortlinkResponseBytes caps the 0-RTT shortlink response read.
+const maxShortlinkResponseBytes = 1 << 20
 
 var (
 	type8Prefix = []byte{0x00, 0x00, 0x00, 0x10, 0x08, 0x00, 0x00, 0x00, 0x0b, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x12}
@@ -119,7 +121,7 @@ func send0RTTRaw(ctx context.Context, target Target, entry pskEntry, recvKey, en
 	if _, err = conn.Write(req); err != nil {
 		return nil, nil, err
 	}
-	raw, err := io.ReadAll(conn)
+	raw, err := readAllLimited(conn, maxShortlinkResponseBytes)
 	if err != nil {
 		return nil, nil, err
 	}

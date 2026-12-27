@@ -22,6 +22,8 @@ const (
 	userInfoURL     = yybHost + "/pc_yyb/pcyyb_get_user_info"
 	loginBusinessID = "pc_yyb_auth"
 	loginAccessKey  = "wgrdg373hy26ww2"
+	// maxOAuthResponseBytes caps OAuth/user-info JSON response reads.
+	maxOAuthResponseBytes = 256 << 10
 )
 
 type LoginBufferCredentials struct {
@@ -256,7 +258,7 @@ func (c *LoginBufferClient) requestJSON(ctx context.Context, method, url string,
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := readAllLimited(resp.Body, maxOAuthResponseBytes)
 	if err != nil {
 		return err
 	}
