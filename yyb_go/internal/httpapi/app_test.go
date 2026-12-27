@@ -377,6 +377,46 @@ func TestJSONBodyOverLimitIsRejected(t *testing.T) {
 	}
 }
 
+func TestNewAppDoesNotBlockOnInitialKeepalive(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	seed, err := NewApp(Config{ResourceRoot: root, RequestTimeout: time.Second, SessionTTL: time.Minute, QRSessionTTL: time.Minute})
+	if err != nil {
+		t.Fatalf("NewApp() error = %v", err)
+	}
+	creds := map[string]any{
+		"openid":       "openid-due",
+		"accesstoken":  "token",
+		"refreshtoken": "refresh",
+		"expires_at":   time.Now().Add(30 * time.Second).Unix(),
+	}
+	if _, err := seed.db.UpsertAccount(ctx, "openid-due", "buffer", nil, nil, nil, nil, creds, nil); err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	_ = seed.Close()
+
+	start := time.Now()
+	app, err := NewApp(Config{ResourceRoot: root, RequestTimeout: time.Second, SessionTTL: time.Minute, QRSessionTTL: time.Minute})
+	if err != nil {
+		t.Fatalf("second NewApp() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		_ = app.Close()
+		t.Fatalf("NewApp() blocked on the initial keepalive for %v", elapsed)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = app.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not cancel the in-flight keepalive within 3s")
+	}
+}
+
 func TestSessionCookieSecureFollowsConfig(t *testing.T) {
 	login := func(t *testing.T, cfg Config) *http.Cookie {
 		t.Helper()

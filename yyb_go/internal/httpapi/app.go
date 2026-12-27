@@ -79,6 +79,11 @@ type App struct {
 
 	stopPurge chan struct{}
 	purgeDone chan struct{}
+
+	// ctx is cancelled by Close so background work (initial purge, keepalive,
+	// in-flight credential refreshes) stops promptly instead of holding Close.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 const (
@@ -146,6 +151,7 @@ func NewApp(cfg Config) (*App, error) {
 	poolCfg.ShortlinkTimeout = cfg.RequestTimeout
 	poolCfg.TCPProxy = cfg.TCPProxy
 	pool := protocol.NewPool(poolCfg, db)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	app := &App{
 		cfg:          cfg,
 		resources:    res,
@@ -160,12 +166,15 @@ func NewApp(cfg Config) (*App, error) {
 		kaRetry:      map[int64]time.Time{},
 		stopPurge:    make(chan struct{}),
 		purgeDone:    make(chan struct{}),
+		ctx:          bgCtx,
+		cancel:       bgCancel,
 	}
 	app.startPurger()
 	return app, nil
 }
 
 func (a *App) Close() error {
+	a.cancel()
 	select {
 	case <-a.stopPurge:
 	default:
@@ -184,7 +193,7 @@ func (a *App) Close() error {
 // renewal — until Close.
 func (a *App) startPurger() {
 	purgeOnce := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
 		defer cancel()
 		if n, err := a.db.PurgeExpiredSessions(ctx); err != nil {
 			log.Printf("purge expired sessions: %v", err)
@@ -197,14 +206,16 @@ func (a *App) startPurger() {
 		}
 	}
 	keepaliveOnce := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		ctx, cancel := context.WithTimeout(a.ctx, 10*time.Minute)
 		defer cancel()
 		a.keepaliveTick(ctx)
 	}
-	purgeOnce()
-	keepaliveOnce()
 	go func() {
 		defer close(a.purgeDone)
+		// The first round runs in the background as well: NewApp must return
+		// before any keepalive network call so the listener starts immediately.
+		purgeOnce()
+		keepaliveOnce()
 		purge := time.NewTicker(time.Hour)
 		keepalive := time.NewTicker(a.cfg.KeepaliveInterval)
 		defer purge.Stop()
