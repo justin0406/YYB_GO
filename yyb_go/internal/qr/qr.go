@@ -74,8 +74,13 @@ type PollResult struct {
 type Client struct {
 	timeout      time.Duration
 	loginBuffers *protocol.LoginBufferClient
-	// pollBase overrides longPollBase in tests.
-	pollBase string
+	// pollBase, oauthURL, qrCodeBase, callbackURL and fetchBuffer override the
+	// production endpoints in tests; empty/nil uses the real ones.
+	pollBase    string
+	oauthURL    string
+	qrCodeBase  string
+	callbackURL string
+	fetchBuffer func(context.Context, protocol.LoginBufferCredentials) (string, error)
 }
 
 func NewClient(timeout time.Duration) *Client {
@@ -105,7 +110,11 @@ func (c *Client) CreateSession(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 	hc := &http.Client{Timeout: c.timeout, Jar: jar}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, oauthURL, nil)
+	endpoint := c.oauthURL
+	if endpoint == "" {
+		endpoint = oauthURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -128,10 +137,14 @@ func (c *Client) CreateSession(ctx context.Context) (*Session, error) {
 		return nil, err
 	}
 	wxuuid := m[1]
+	base := c.qrCodeBase
+	if base == "" {
+		base = qrBase
+	}
 	return &Session{
 		ID:         id,
 		WXUUID:     wxuuid,
-		QRCodeURL:  qrBase + wxuuid,
+		QRCodeURL:  base + wxuuid,
 		CreatedAt:  time.Now(),
 		HTTPClient: hc,
 		Jar:        jar,
@@ -260,7 +273,11 @@ func (c *Client) GetLoginBuffer(ctx context.Context, sess *Session) (protocol.Lo
 	if sess.AuthorizeCode == "" {
 		return protocol.LoginBufferResult{}, fmt.Errorf("QR session is not authorized yet")
 	}
-	cb := callbackURL + "?" + url.Values{
+	cbBase := c.callbackURL
+	if cbBase == "" {
+		cbBase = callbackURL
+	}
+	cb := cbBase + "?" + url.Values{
 		"login_type": {"WX"},
 		"code":       {sess.AuthorizeCode},
 		"state":      {"web"},
@@ -280,7 +297,11 @@ func (c *Client) GetLoginBuffer(ctx context.Context, sess *Session) (protocol.Lo
 	if err != nil {
 		return protocol.LoginBufferResult{}, err
 	}
-	lb, err := c.loginBuffers.FetchLoginBuffer(ctx, creds)
+	fetch := c.fetchBuffer
+	if fetch == nil {
+		fetch = c.loginBuffers.FetchLoginBuffer
+	}
+	lb, err := fetch(ctx, creds)
 	if err != nil {
 		return protocol.LoginBufferResult{}, err
 	}
