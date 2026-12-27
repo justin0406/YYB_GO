@@ -159,12 +159,12 @@ func (m *mmtlsClient) recvPlain() (byte, []byte, error) {
 }
 
 func (m *mmtlsClient) recvDecrypt(g cipher.AEAD, iv []byte) (byte, []byte, error) {
+	if g == nil {
+		return 0, nil, fmt.Errorf("record cipher not ready")
+	}
 	r, err := m.nextRecord()
 	if err != nil {
 		return 0, nil, err
-	}
-	if g == nil {
-		return 0, nil, fmt.Errorf("record cipher not ready")
 	}
 	pt, err := decryptRecordPayloadAEAD(g, iv, m.rxSeq, r.ContentType, r.Payload)
 	if err != nil {
