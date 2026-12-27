@@ -13,6 +13,13 @@ var ErrStaleSession = errors.New("stale session keys")
 // non-zero business code. Refreshing the token / login_buffer may recover.
 var ErrAuthRejected = errors.New("credentials rejected")
 
+// ErrProtocol indicates an upstream protocol answer could not be decrypted or
+// parsed (bad GCM/LZ4, truncated or unexpected ManualAuth response). Unlike
+// ErrAuthRejected it is not a verdict on the credentials: the account must not
+// be refreshed or marked expired, the request just fails and may be retried
+// later.
+var ErrProtocol = errors.New("protocol error")
+
 // ErrLoginBudgetExhausted indicates the account already used its sliding-window
 // budget of OAuth-layer calls (fresh logins / forced credential refreshes), so
 // the request was refused locally instead of provoking the upstream again.

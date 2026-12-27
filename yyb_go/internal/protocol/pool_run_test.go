@@ -60,6 +60,7 @@ func TestPoolRunFallbackClassification(t *testing.T) {
 		for _, typed := range []error{
 			fmt.Errorf("wrapped: %w", ErrAuthRejected),
 			fmt.Errorf("wrapped: %w", ErrLoginBudgetExhausted),
+			fmt.Errorf("wrapped: %w", ErrProtocol),
 			fmt.Errorf("wrapped: %w", context.Canceled),
 			fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
 		} {
@@ -91,6 +92,7 @@ func TestPoolRunFallbackClassification(t *testing.T) {
 			fmt.Errorf("wrapped: %w", ErrAuthRejected),
 			fmt.Errorf("wrapped: %w", ErrStaleSession),
 			fmt.Errorf("wrapped: %w", ErrLoginBudgetExhausted),
+			fmt.Errorf("wrapped: %w", ErrProtocol),
 			fmt.Errorf("wrapped: %w", context.Canceled),
 		} {
 			rr := run(t, newPool(), nil, []error{typed})

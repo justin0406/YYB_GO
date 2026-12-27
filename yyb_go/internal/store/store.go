@@ -53,6 +53,11 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `
 
+// ErrSessionCorrupt marks a stored session row whose blob cannot be decoded.
+// Callers treat it as a stale cache entry (drop the row and re-login), not as
+// a storage failure.
+var ErrSessionCorrupt = errors.New("corrupt session blob")
+
 type DB struct {
 	sql *sql.DB
 }
@@ -429,7 +434,7 @@ func scanSession(row accountScanner) (*SessionRow, error) {
 	}
 	decoded, err := decodeSessionBlob(blob)
 	if err != nil {
-		return nil, fmt.Errorf("decode session_blob: %w", err)
+		return nil, fmt.Errorf("%w: decode session_blob: %v", ErrSessionCorrupt, err)
 	}
 	s.SessionBlob = decoded
 	return &s, nil
