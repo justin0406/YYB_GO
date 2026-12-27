@@ -39,7 +39,6 @@ const (
 type notifier struct {
 	channel string
 	token   string
-	topic   string
 	// ctx is the base cancellation context for deliveries (app lifetime).
 	// nil falls back to context.Background().
 	ctx          context.Context
@@ -52,7 +51,7 @@ type notifier struct {
 	wg     sync.WaitGroup
 }
 
-func newNotifier(channel, token, topic string) *notifier {
+func newNotifier(channel, token string) *notifier {
 	channel = strings.ToLower(strings.TrimSpace(channel))
 	if token == "" {
 		channel = ""
@@ -60,7 +59,6 @@ func newNotifier(channel, token, topic string) *notifier {
 	return &notifier{
 		channel:      channel,
 		token:        token,
-		topic:        topic,
 		sent:         map[string]time.Time{},
 		maxAttempts:  notifyMaxAttempts,
 		retryBackoff: notifyRetryBackoff,
@@ -241,9 +239,12 @@ func (n *notifier) deliver(ctx context.Context, title, body string) error {
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	case notifyChannelPushPlus:
-		payload, _ := json.Marshal(map[string]string{
+		payload, err := json.Marshal(map[string]string{
 			"token": n.token, "title": title, "content": body, "template": "txt",
 		})
+		if err != nil {
+			return err
+		}
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost,
 			"https://www.pushplus.plus/send", bytes.NewReader(payload))
 		if err != nil {
@@ -251,9 +252,12 @@ func (n *notifier) deliver(ctx context.Context, title, body string) error {
 		}
 		req.Header.Set("Content-Type", "application/json")
 	case notifyChannelWeCom:
-		payload, _ := json.Marshal(map[string]any{
+		payload, err := json.Marshal(map[string]any{
 			"msgtype": "text", "text": map[string]string{"content": title + "\n" + body},
 		})
+		if err != nil {
+			return err
+		}
 		endpoint := n.token
 		if !strings.HasPrefix(endpoint, "http") {
 			endpoint = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + endpoint

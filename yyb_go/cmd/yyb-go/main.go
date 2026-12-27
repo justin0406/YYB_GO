@@ -61,7 +61,6 @@ func main() {
 		QRSessionTTL:   5 * time.Minute,
 		NotifyChannel:  notifyChannel,
 		NotifyToken:    notifyToken,
-		NotifyTopic:    strings.TrimSpace(os.Getenv("YYB_NOTIFY_TOPIC")),
 	}
 
 	app, err := httpapi.NewApp(cfg)

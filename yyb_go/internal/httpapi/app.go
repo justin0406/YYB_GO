@@ -51,7 +51,6 @@ type Config struct {
 	// channel disables notifications.
 	NotifyChannel string
 	NotifyToken   string
-	NotifyTopic   string
 	// CookieSecure marks the session cookie Secure. Direct HTTPS is detected
 	// automatically; set this when serving behind an HTTPS reverse proxy.
 	CookieSecure bool
@@ -169,7 +168,7 @@ func NewApp(cfg Config) (*App, error) {
 		pool:         pool,
 		qr:           qr.NewClient(cfg.RequestTimeout),
 		appIDs:       newAppIDPolicy(),
-		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken, cfg.NotifyTopic),
+		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken),
 		loginLimiter: newLoginLimiter(),
 		qrSessions:   map[string]*qr.Session{},
 		sessions:     map[string]time.Time{},

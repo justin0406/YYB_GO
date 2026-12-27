@@ -20,7 +20,7 @@ func TestNotifierDedupesPerAuthorization(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n := newNotifier(notifyChannelWeCom, srv.URL)
 	acc := &store.WechatAccount{
 		ID:          7,
 		OpenID:      "openid-7",
@@ -43,14 +43,14 @@ func TestNotifierDedupesPerAuthorization(t *testing.T) {
 }
 
 func TestNotifierDisabledWithoutChannel(t *testing.T) {
-	n := newNotifier("", "token", "")
+	n := newNotifier("", "token")
 	if n.enabled() {
 		t.Fatalf("notifier without a channel must be disabled")
 	}
 	if n.claim(1, 1) {
 		t.Fatalf("disabled notifier must never claim a notification")
 	}
-	n2 := newNotifier(notifyChannelPushPlus, "", "")
+	n2 := newNotifier(notifyChannelPushPlus, "")
 	if n2.enabled() {
 		t.Fatalf("notifier without a token must be disabled")
 	}
@@ -61,14 +61,14 @@ func TestNotifierDeliveryFailureIsNotFatal(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	n := newNotifier(notifyChannelPushPlus, srv.URL, "")
+	n := newNotifier(notifyChannelPushPlus, srv.URL)
 	acc := &store.WechatAccount{ID: 1, OpenID: "o"}
 	n.notifyAccountExpired(acc, "x")
 	n.wait() // must return without panicking or blocking
 }
 
 func TestNotifierRedactsTokenOnTransportError(t *testing.T) {
-	n := newNotifier(notifyChannelWeCom, "http://127.0.0.1:1/secret-key-should-not-appear", "")
+	n := newNotifier(notifyChannelWeCom, "http://127.0.0.1:1/secret-key-should-not-appear")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	err := n.deliver(ctx, "t", "b")
@@ -87,7 +87,7 @@ func TestNotifyAccountExpiredBodyIsJSONSafe(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n := newNotifier(notifyChannelWeCom, srv.URL)
 	acc := &store.WechatAccount{ID: 3, OpenID: "openid-3", Nickname: strPtr("泽腾")}
 	n.notifyAccountExpired(acc, "42007")
 	n.wait()
@@ -108,7 +108,7 @@ func contains(s, sub string) bool {
 }
 
 func TestPruneSentDropsAgedKeys(t *testing.T) {
-	n := newNotifier("serverchan", "tok", "")
+	n := newNotifier("serverchan", "tok")
 	n.sent["1:100"] = time.Now().Add(-2 * sessionLifetime)
 	n.sent["2:200"] = time.Now()
 
@@ -132,7 +132,7 @@ func TestNotifierRetriesTransientFailure(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n := newNotifier(notifyChannelWeCom, srv.URL)
 	n.retryBackoff = time.Millisecond
 	acc := &store.WechatAccount{ID: 11, OpenID: "openid-11"}
 	n.notifyAccountExpired(acc, "42007")
@@ -154,7 +154,7 @@ func TestNotifierReleasesClaimAfterExhaustedRetries(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n := newNotifier(notifyChannelWeCom, srv.URL)
 	n.retryBackoff = time.Millisecond
 	n.maxAttempts = 2
 	acc := &store.WechatAccount{ID: 12, OpenID: "openid-12"}
@@ -204,7 +204,7 @@ func TestNotifierShutdownDropsNewAndCancelsInFlight(t *testing.T) {
 	defer close(release)
 
 	base, cancel := context.WithCancel(context.Background())
-	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n := newNotifier(notifyChannelWeCom, srv.URL)
 	n.ctx = base
 	n.notifyAccountExpired(&store.WechatAccount{ID: 1, OpenID: "o1"}, "x")
 	select {
@@ -239,7 +239,7 @@ func TestNotifierShutdownConcurrentWithSendDoesNotRace(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n := newNotifier(notifyChannelWeCom, srv.URL)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

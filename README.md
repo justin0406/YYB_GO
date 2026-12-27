@@ -53,7 +53,6 @@ go run ./cmd/yyb-go -host 127.0.0.1 -port 8000
 | `-cookie-secure` | `YYB_COOKIE_SECURE` | `false` | 会话 Cookie 加 `Secure` 标记；HTTPS 反向代理后部署时开启（直连 HTTPS 自动启用） |
 | — | `YYB_NOTIFY_CHANNEL` | 空 | 掉线通知渠道：`serverchan` / `pushplus` / `wecom` |
 | — | `YYB_NOTIFY_TOKEN` | 空 | 对应渠道的 SendKey / token / webhook key |
-| — | `YYB_NOTIFY_TOPIC` | 空 | 通知分组（渠道支持时使用） |
 | — | `YYB_CODE_DENY_APPIDS` | 空 | 追加取码黑名单，逗号分隔 |
 | — | `YYB_CODE_ALLOW_APPIDS` | 空 | 放行 AppID（优先于内置与 `DENY` 名单），逗号分隔 |
 
