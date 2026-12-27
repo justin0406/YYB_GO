@@ -179,9 +179,14 @@ func NewApp(cfg Config) (*App, error) {
 		ctx:          bgCtx,
 		cancel:       bgCancel,
 	}
+	app.notify.ctx = bgCtx
 	app.startPurger()
 	return app, nil
 }
+
+// Context returns the app-lifetime context, cancelled by Close. It is used as
+// the HTTP server base context so in-flight requests are cancelled on shutdown.
+func (a *App) Context() context.Context { return a.ctx }
 
 func (a *App) Close() error {
 	a.cancel()
@@ -191,7 +196,7 @@ func (a *App) Close() error {
 		close(a.stopPurge)
 	}
 	<-a.purgeDone
-	a.notify.wait()
+	a.notify.shutdown()
 	if a.db != nil {
 		return a.db.Close()
 	}

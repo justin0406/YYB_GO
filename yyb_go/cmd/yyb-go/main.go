@@ -72,8 +72,12 @@ func main() {
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           app.Handler(),
+		Addr:    addr,
+		Handler: app.Handler(),
+		// Incoming request contexts derive from the app lifetime context, so
+		// when Shutdown times out and Close cancels it, lingering handlers
+		// (refreshes, pacing waits) are cancelled before the DB is closed.
+		BaseContext:       func(net.Listener) context.Context { return app.Context() },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		// 批量刷新/重同步接口受 app 层 90s 请求预算约束（超时返回部分结果），

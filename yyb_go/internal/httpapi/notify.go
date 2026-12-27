@@ -23,23 +23,33 @@ import (
 // produces a new timestamp and may notify again.
 //
 // Delivery is asynchronous with its own timeout and never blocks or fails the
-// caller; errors are only logged, with credential material redacted.
+// caller; transient failures are retried a bounded number of times and the
+// dedupe claim is released if every attempt fails, so the alert is not lost
+// forever. Errors are only logged, with credential material redacted.
 
 const (
 	notifyChannelServerChan = "serverchan"
 	notifyChannelPushPlus   = "pushplus"
 	notifyChannelWeCom      = "wecom"
 	notifyTimeout           = 20 * time.Second
+	notifyMaxAttempts       = 3
+	notifyRetryBackoff      = 500 * time.Millisecond
 )
 
 type notifier struct {
 	channel string
 	token   string
 	topic   string
+	// ctx is the base cancellation context for deliveries (app lifetime).
+	// nil falls back to context.Background().
+	ctx          context.Context
+	maxAttempts  int
+	retryBackoff time.Duration
 
-	mu   sync.Mutex
-	sent map[string]time.Time // dedupe key → when it was sent
-	wg   sync.WaitGroup
+	mu     sync.Mutex
+	closed bool
+	sent   map[string]time.Time // dedupe key → when it was claimed
+	wg     sync.WaitGroup
 }
 
 func newNotifier(channel, token, topic string) *notifier {
@@ -47,25 +57,48 @@ func newNotifier(channel, token, topic string) *notifier {
 	if token == "" {
 		channel = ""
 	}
-	return &notifier{channel: channel, token: token, topic: topic, sent: map[string]time.Time{}}
+	return &notifier{
+		channel:      channel,
+		token:        token,
+		topic:        topic,
+		sent:         map[string]time.Time{},
+		maxAttempts:  notifyMaxAttempts,
+		retryBackoff: notifyRetryBackoff,
+	}
+}
+
+func notifyKey(accountID, authorizationAt int64) string {
+	return fmt.Sprintf("%d:%d", accountID, authorizationAt)
 }
 
 func (n *notifier) enabled() bool { return n != nil && n.channel != "" }
 
 // claim reports whether this (account, authorization) pair still needs a
-// notification, recording it as sent when so.
+// notification, recording it as claimed when so. A closed notifier never
+// claims: shutdown is final.
 func (n *notifier) claim(accountID int64, authorizationAt int64) bool {
 	if !n.enabled() {
 		return false
 	}
-	key := fmt.Sprintf("%d:%d", accountID, authorizationAt)
+	key := notifyKey(accountID, authorizationAt)
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.closed {
+		return false
+	}
 	if _, ok := n.sent[key]; ok {
 		return false
 	}
 	n.sent[key] = time.Now()
 	return true
+}
+
+// release drops a dedupe claim so a later attempt may notify again. Called
+// when every delivery attempt failed.
+func (n *notifier) release(key string) {
+	n.mu.Lock()
+	delete(n.sent, key)
+	n.mu.Unlock()
 }
 
 // pruneSent drops dedupe keys older than maxAge. A re-scan produces a fresh
@@ -97,6 +130,7 @@ func (n *notifier) notifyAccountExpired(acc *store.WechatAccount, detail string)
 	if !n.claim(acc.ID, authorizationAt) {
 		return
 	}
+	key := notifyKey(acc.ID, authorizationAt)
 	name := deref(acc.Nickname)
 	if name == "" {
 		name = acc.OpenID
@@ -104,28 +138,83 @@ func (n *notifier) notifyAccountExpired(acc *store.WechatAccount, detail string)
 	title := "YYB 账号需要重新扫码"
 	body := fmt.Sprintf("账号 %s（openid %s）的授权已被微信拒绝，需要重新扫码。\n%s",
 		name, acc.OpenID, detail)
-	n.send(title, body)
+	if !n.send(key, title, body) {
+		n.release(key)
+	}
 }
 
-func (n *notifier) send(title, body string) {
+// send starts an asynchronous delivery with bounded retries. The closed check
+// and wg.Add happen under the same mutex that shutdown takes before waiting,
+// so Add can never race with Wait. It returns false when the notifier is closed.
+func (n *notifier) send(key, title, body string) bool {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return false
+	}
 	n.wg.Add(1)
+	n.mu.Unlock()
 	go func() {
 		defer n.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
-		defer cancel()
-		if err := n.deliver(ctx, title, body); err != nil {
-			log.Printf("notify: %s delivery failed: %v", n.channel, err)
-		} else {
-			log.Printf("notify: %s delivered", n.channel)
+		base := n.ctx
+		if base == nil {
+			base = context.Background()
 		}
+		attempts := n.maxAttempts
+		if attempts <= 0 {
+			attempts = notifyMaxAttempts
+		}
+		backoff := n.retryBackoff
+		if backoff <= 0 {
+			backoff = notifyRetryBackoff
+		}
+		var lastErr error
+		for attempt := 1; attempt <= attempts; attempt++ {
+			ctx, cancel := context.WithTimeout(base, notifyTimeout)
+			err := n.deliver(ctx, title, body)
+			cancel()
+			if err == nil {
+				log.Printf("notify: %s delivered (attempt %d/%d)", n.channel, attempt, attempts)
+				return
+			}
+			lastErr = err
+			if attempt == attempts {
+				break
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-base.Done():
+				timer.Stop()
+				log.Printf("notify: %s delivery aborted on shutdown: %v", n.channel, lastErr)
+				n.release(key)
+				return
+			}
+			backoff *= 2
+		}
+		log.Printf("notify: %s delivery failed after %d attempts, releasing claim: %v", n.channel, attempts, lastErr)
+		n.release(key)
 	}()
+	return true
 }
 
-// wait blocks until in-flight notifications finish (bounded by Close).
+// wait blocks until in-flight notifications finish.
 func (n *notifier) wait() {
 	if n == nil {
 		return
 	}
+	n.wg.Wait()
+}
+
+// shutdown marks the notifier closed so no new delivery can start, then waits
+// for in-flight deliveries (whose contexts are cancelled via Close/app ctx).
+func (n *notifier) shutdown() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.closed = true
+	n.mu.Unlock()
 	n.wg.Wait()
 }
 

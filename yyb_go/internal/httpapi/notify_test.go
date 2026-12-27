@@ -121,3 +121,135 @@ func TestPruneSentDropsAgedKeys(t *testing.T) {
 		t.Fatal("fresh dedupe key must be kept")
 	}
 }
+
+func TestNotifierRetriesTransientFailure(t *testing.T) {
+	var hits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt64(&hits, 1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n.retryBackoff = time.Millisecond
+	acc := &store.WechatAccount{ID: 11, OpenID: "openid-11"}
+	n.notifyAccountExpired(acc, "42007")
+	n.wait()
+	if got := atomic.LoadInt64(&hits); got != 2 {
+		t.Fatalf("delivery attempts = %d, want 2 (one retry after transient failure)", got)
+	}
+}
+
+func TestNotifierReleasesClaimAfterExhaustedRetries(t *testing.T) {
+	var hits int64
+	var succeed int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&hits, 1)
+		if atomic.LoadInt32(&succeed) == 0 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n.retryBackoff = time.Millisecond
+	n.maxAttempts = 2
+	acc := &store.WechatAccount{ID: 12, OpenID: "openid-12"}
+	n.notifyAccountExpired(acc, "42007")
+	n.wait()
+	if got := atomic.LoadInt64(&hits); got != 2 {
+		t.Fatalf("delivery attempts = %d, want 2", got)
+	}
+	key := notifyKey(acc.ID, 0)
+	n.mu.Lock()
+	_, claimed := n.sent[key]
+	n.mu.Unlock()
+	if claimed {
+		t.Fatalf("claim was not released after exhausted retries")
+	}
+	// A later report for the same authorization is retried and can succeed.
+	atomic.StoreInt32(&succeed, 1)
+	n.notifyAccountExpired(acc, "42007")
+	n.wait()
+	if got := atomic.LoadInt64(&hits); got != 3 {
+		t.Fatalf("delivery attempts after release = %d, want 3", got)
+	}
+	// Once delivered the claim stays and dedupes.
+	n.notifyAccountExpired(acc, "42007")
+	n.wait()
+	if got := atomic.LoadInt64(&hits); got != 3 {
+		t.Fatalf("delivery attempts after success = %d, want 3 (deduped)", got)
+	}
+}
+
+func TestNotifierShutdownDropsNewAndCancelsInFlight(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var hits int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&hits, 1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	base, cancel := context.WithCancel(context.Background())
+	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	n.ctx = base
+	n.notifyAccountExpired(&store.WechatAccount{ID: 1, OpenID: "o1"}, "x")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery did not start")
+	}
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		n.shutdown()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown() did not cancel/await the in-flight delivery")
+	}
+	before := atomic.LoadInt64(&hits)
+	n.notifyAccountExpired(&store.WechatAccount{ID: 2, OpenID: "o2"}, "x")
+	if n.send("k", "t", "b") {
+		t.Fatal("send() after shutdown must be rejected")
+	}
+	n.wait()
+	if got := atomic.LoadInt64(&hits); got != before {
+		t.Fatalf("notifications started after shutdown: hits %d -> %d", before, got)
+	}
+}
+
+func TestNotifierShutdownConcurrentWithSendDoesNotRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	n := newNotifier(notifyChannelWeCom, srv.URL, "")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := int64(0); i < 50; i++ {
+			n.notifyAccountExpired(&store.WechatAccount{ID: i, OpenID: "o"}, "x")
+		}
+	}()
+	// Give the producer a head start, then close while it may still be sending.
+	time.Sleep(time.Millisecond)
+	n.shutdown()
+	<-done
+	n.wait()
+}
