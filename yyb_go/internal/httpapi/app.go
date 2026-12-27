@@ -11,11 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +64,9 @@ type App struct {
 	qr        *qr.Client
 	appIDs    *appIDPolicy
 	notify    *notifier
+	// loginLimiter protects POST /login: per-IP token bucket plus a global
+	// concurrency cap (see login_limiter.go).
+	loginLimiter *loginLimiter
 
 	mu         sync.Mutex
 	qrSessions map[string]*qr.Session
@@ -164,6 +169,7 @@ func NewApp(cfg Config) (*App, error) {
 		qr:           qr.NewClient(cfg.RequestTimeout),
 		appIDs:       newAppIDPolicy(),
 		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken, cfg.NotifyTopic),
+		loginLimiter: newLoginLimiter(),
 		qrSessions:   map[string]*qr.Session{},
 		sessions:     map[string]time.Time{},
 		refreshLocks: map[int64]chan struct{}{},
@@ -425,9 +431,21 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 const maxLoginBodyBytes = 4 << 10
 
 func (a *App) doLogin(w http.ResponseWriter, r *http.Request) {
-	// /login is reachable without authentication; cap the body before
-	// ParseForm so an oversized urlencoded/multipart request cannot buffer
-	// megabytes of memory per unauthenticated connection.
+	// /login is reachable without authentication: bound concurrent attempts
+	// and each client IP's attempt rate before doing any parsing or crypto.
+	if !a.loginLimiter.tryAcquireSlot() {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "too many concurrent login attempts; retry shortly")
+		return
+	}
+	defer a.loginLimiter.releaseSlot()
+	if ok, wait := a.loginLimiter.allow(clientIP(r)); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		writeError(w, http.StatusTooManyRequests, "too many login attempts; retry later")
+		return
+	}
+	// Cap the body before ParseForm so an oversized urlencoded/multipart
+	// request cannot buffer megabytes of memory per unauthenticated connection.
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		http.Redirect(w, r, "/login?error=1", http.StatusSeeOther)

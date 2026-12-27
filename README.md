@@ -76,7 +76,8 @@ curl -H "Authorization: Bearer $YYB_AUTH_PASSWORD" \
 ```
 
 受保护前缀：`/qr`、`/accounts`、`/wxapp`。`/health`、`/login`、`/docs`、`/openapi.json`
-与页面外壳不鉴权（页面本身不含数据）。
+与页面外壳不鉴权（页面本身不含数据）。`POST /login` 有防爆破限制：每 IP 每分钟 10 次
+令牌桶、全局并发上限 8，超限返回 `429` 并带 `Retry-After`。
 
 公网部署建议在前面加一层 HTTPS 反向代理。
 
