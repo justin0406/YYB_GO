@@ -101,7 +101,7 @@ func newOpenAPISpec() map[string]any {
 			"/accounts/refresh": map[string]any{
 				"post": openAPIOperation(
 					[]string{"accounts"},
-					"刷新账号存活状态",
+					"刷新账号存活状态（批量默认跳过 expired，可传 force=true 强制重试）",
 					nil,
 					jsonOptionalRequestBody(refSchema("AccountRefRequest")),
 					defaulted(map[string]any{
@@ -112,7 +112,7 @@ func newOpenAPISpec() map[string]any {
 			"/accounts/resync": map[string]any{
 				"post": openAPIOperation(
 					[]string{"accounts"},
-					"重新同步账号资料",
+					"重新同步账号资料（批量返回 updated 与 errors）",
 					nil,
 					jsonOptionalRequestBody(refSchema("AccountRefRequest")),
 					defaulted(map[string]any{
@@ -219,7 +219,8 @@ func newOpenAPISpec() map[string]any {
 					"openid":  map[string]any{"type": "string"},
 				}),
 				"AccountRefRequest": objectSchema(nil, map[string]any{
-					"ref": map[string]any{"type": "string", "description": "账号 ID、UIN 或 openid。支持批量操作的接口不传时表示全部账号。"},
+					"ref":   map[string]any{"type": "string", "description": "账号 ID、UIN 或 openid。支持批量操作的接口不传时表示全部账号。"},
+					"force": map[string]any{"type": "boolean", "description": "仅 /accounts/refresh 批量时有效：为 true 时连已标记 expired 的账号也尝试刷新（默认跳过，等待重新扫码）。"},
 				}),
 				"RefreshResponse": oneOfSchema(
 					refSchema("RefreshResult"),
@@ -227,8 +228,17 @@ func newOpenAPISpec() map[string]any {
 				),
 				"ResyncResponse": oneOfSchema(
 					refSchema("AccountPublic"),
-					arraySchema(refSchema("AccountPublic")),
+					refSchema("ResyncBatchResponse"),
 				),
+				"ResyncBatchResponse": objectSchema([]string{"updated", "errors"}, map[string]any{
+					"updated": arraySchema(refSchema("AccountPublic")),
+					"errors":  arraySchema(refSchema("ResyncError")),
+				}),
+				"ResyncError": objectSchema([]string{"id", "error"}, map[string]any{
+					"id":     int64Schema(),
+					"openid": map[string]any{"type": "string"},
+					"error":  map[string]any{"type": "string"},
+				}),
 				"WxappRequest": objectSchema([]string{"ref", "app_id"}, map[string]any{
 					"ref":    map[string]any{"type": "string", "description": "账号 ID、UIN 或 openid。"},
 					"app_id": map[string]any{"type": "string"},

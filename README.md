@@ -101,8 +101,8 @@ curl -H "Authorization: Bearer $YYB_AUTH_PASSWORD" \
 | `GET` | `/accounts` | 账号列表（不含凭据） |
 | `DELETE` | `/accounts?ref=...` | 删除账号 |
 | `GET` | `/accounts/avatar?ref=...` | 头像；本地有缓存则直接返回，否则 302 到远程地址 |
-| `POST` | `/accounts/refresh` | 刷新凭据与存活状态；不传 `ref` 时处理全部账号 |
-| `POST` | `/accounts/resync` | 重新同步昵称与头像；不传 `ref` 时处理全部账号 |
+| `POST` | `/accounts/refresh` | 刷新凭据与存活状态；不传 `ref` 时处理全部账号（默认跳过 `expired`，传 `{"force":true}` 可强制重试） |
+| `POST` | `/accounts/resync` | 重新同步昵称与头像；不传 `ref` 时处理全部账号，返回 `{"updated":[...],"errors":[...]}` |
 
 `ref` 可以是账号 ID、UIN 或 openid。账号状态：`alive`（可用）、`expired`（授权失效，
 需重新扫码）、`unknown`（网络等原因未判定）。
@@ -151,7 +151,7 @@ curl -H "Authorization: Bearer $YYB_AUTH_PASSWORD" \
 | 同账号限速 | 间隔 3 秒，排队上限 20 秒 | 防止整点脚本突发；超限返回 `429` + `Retry-After: 3` |
 | 取码熔断 | 同一 `(账号, app_id)` 连续 3 次空 code 冷却 10 分钟；5 分钟内 3 个不同 app_id 空码则整账号冷却 15 分钟 | 停止对已知失败的组合重复请求；命中返回 `429` + `Retry-After: 900` |
 | 登录预算 | 每账号 10 分钟 3 次 OAuth 层调用 | 防止频繁重登触发风控；超限时以原错误失败 |
-| 凭据续期 | 每 2 分钟检查，token 到期前 4 分钟续期 | 定时小额续期，替代"出错才刷新" |
+| 凭据续期 | 每 2 分钟检查，token 到期前 4 分钟续期 | 定时小额续期，替代"出错才刷新"；刷新成功后 60 秒内其他刷新入口复用结果（防抖） |
 | 登录票据 | 每次登录前用当前 access token 现取 | 票据寿命短于 token，现取可避免首登失败与多余的凭据轮换 |
 | AppID 黑名单 | 内置电脑管家、京东护照等网站应用 | 这类 AppID 取码会在数秒内使账号授权失效 |
 

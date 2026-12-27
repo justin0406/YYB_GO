@@ -37,3 +37,30 @@ func TestCredentialsDue(t *testing.T) {
 		t.Fatalf("legacy record near expiry must be due")
 	}
 }
+
+func TestRefreshDebounced(t *testing.T) {
+	now := time.Now()
+	creds := protocol.LoginBufferCredentials{
+		AccessToken: "a",
+		ExpiresAt:   now.Add(time.Hour).Unix(),
+		RefreshedAt: now.Add(-10 * time.Second).Unix(),
+	}
+	if !refreshDebounced(creds, now, 4*time.Minute, 60*time.Second) {
+		t.Fatalf("credentials refreshed 10s ago with a valid token must be debounced")
+	}
+	// Older than the debounce window: a deliberate refresh may go upstream.
+	creds.RefreshedAt = now.Add(-2 * time.Minute).Unix()
+	if refreshDebounced(creds, now, 4*time.Minute, 60*time.Second) {
+		t.Fatalf("credentials refreshed 2m ago must not be debounced")
+	}
+	// Token actually due: refresh even if RefreshedAt is recent.
+	creds.RefreshedAt = now.Add(-5 * time.Second).Unix()
+	creds.ExpiresAt = now.Add(time.Minute).Unix()
+	if refreshDebounced(creds, now, 4*time.Minute, 60*time.Second) {
+		t.Fatalf("credentials due for renewal must never be debounced")
+	}
+	// Missing timestamp / token: never debounced.
+	if refreshDebounced(protocol.LoginBufferCredentials{AccessToken: "a", ExpiresAt: now.Add(time.Hour).Unix()}, now, 4*time.Minute, 60*time.Second) {
+		t.Fatalf("legacy credentials without RefreshedAt must not be debounced")
+	}
+}

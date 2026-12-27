@@ -73,7 +73,7 @@ type App struct {
 	// refreshLocks serializes credential refreshes per account; kaRetry
 	// holds keepalive retry deadlines after non-verdict failures.
 	refreshMu    sync.Mutex
-	refreshLocks map[int64]*sync.Mutex
+	refreshLocks map[int64]chan struct{}
 	kaMu         sync.Mutex
 	kaRetry      map[int64]time.Time
 
@@ -86,6 +86,8 @@ type App struct {
 	cancel context.CancelFunc
 	// paceFn overrides Pool.Pace in tests; nil uses the real pacing gate.
 	paceFn func(context.Context, int64) error
+	// resyncFn overrides resyncProfile in tests; nil uses the real lookup.
+	resyncFn func(context.Context, *store.WechatAccount) (*store.WechatAccount, error)
 }
 
 const (
@@ -164,7 +166,7 @@ func NewApp(cfg Config) (*App, error) {
 		notify:       newNotifier(cfg.NotifyChannel, cfg.NotifyToken, cfg.NotifyTopic),
 		qrSessions:   map[string]*qr.Session{},
 		sessions:     map[string]time.Time{},
-		refreshLocks: map[int64]*sync.Mutex{},
+		refreshLocks: map[int64]chan struct{}{},
 		kaRetry:      map[int64]time.Time{},
 		stopPurge:    make(chan struct{}),
 		purgeDone:    make(chan struct{}),
@@ -720,7 +722,7 @@ func (a *App) handleAccountRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Ref == "" {
-		a.refreshAll(w, r)
+		a.refreshAll(w, r, body.Force)
 		return
 	}
 	acc, ok := a.resolveAccountRef(w, r, body.Ref)
@@ -796,6 +798,8 @@ func acceptWXAppRoute(w http.ResponseWriter, r *http.Request, path string) bool 
 
 type accountRefIn struct {
 	Ref string `json:"ref"`
+	// Force makes a batch refresh also retry accounts already marked expired.
+	Force bool `json:"force,omitempty"`
 }
 
 type wxappRequest struct {
@@ -893,7 +897,7 @@ func (a *App) resolveAccountRef(w http.ResponseWriter, r *http.Request, ref stri
 	return acc, true
 }
 
-func (a *App) refreshAll(w http.ResponseWriter, r *http.Request) {
+func (a *App) refreshAll(w http.ResponseWriter, r *http.Request, force bool) {
 	// 批量接口受整体预算约束：账号多时串行扫描可能超过分钟级，超时后剩余
 	// 账号快速失败并返回部分结果，而不是把响应挂到超过 WriteTimeout。
 	ctx, cancel := context.WithTimeout(r.Context(), bulkRefreshBudget)
@@ -905,9 +909,22 @@ func (a *App) refreshAll(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(accounts))
 	for _, acc := range accounts {
+		// Same policy as keepalive: an account already judged expired waits for
+		// a re-scan (or an explicit {"force":true} batch) instead of provoking
+		// the upstream again. A single-account refresh with ref stays explicit.
+		if !force && acc.Status != nil && *acc.Status == "expired" {
+			out = append(out, refreshOut(acc, "expired"))
+			continue
+		}
 		out = append(out, refreshOut(acc, a.refreshLiveness(ctx, acc)))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+type resyncFailure struct {
+	ID     int64  `json:"id"`
+	OpenID string `json:"openid,omitempty"`
+	Error  string `json:"error"`
 }
 
 func (a *App) resyncAll(w http.ResponseWriter, r *http.Request) {
@@ -918,16 +935,23 @@ func (a *App) resyncAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	out := make([]store.AccountPublic, 0, len(accounts))
-	for _, acc := range accounts {
-		updated, err := a.resyncProfile(ctx, acc)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		out = append(out, updated.Public())
+	fn := a.resyncProfile
+	if a.resyncFn != nil {
+		fn = a.resyncFn
 	}
-	writeJSON(w, http.StatusOK, out)
+	updated := make([]store.AccountPublic, 0, len(accounts))
+	failed := make([]resyncFailure, 0)
+	for _, acc := range accounts {
+		fresh, err := fn(ctx, acc)
+		if err != nil {
+			// Collect per-account failures and keep going so one bad row does
+			// not discard the results already produced for the other accounts.
+			failed = append(failed, resyncFailure{ID: acc.ID, OpenID: acc.OpenID, Error: err.Error()})
+			continue
+		}
+		updated = append(updated, fresh.Public())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "errors": failed})
 }
 
 func (a *App) serveAvatar(w http.ResponseWriter, r *http.Request, acc *store.WechatAccount) {
@@ -956,10 +980,16 @@ func (a *App) storeFromScan(ctx context.Context, loginBuffer string, creds proto
 func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) string {
 	// Serialize per account and re-read first: a scheduled keepalive renewal
 	// and an error-triggered refresh must not race on the same rotating
-	// refresh token, and the caller's snapshot may already be stale.
+	// refresh token, and the caller's snapshot may already be stale. Waiting
+	// for the lock honors ctx so a batch budget or shutdown is not overrun.
 	lock := a.refreshLockFor(acc.ID)
-	lock.Lock()
-	defer lock.Unlock()
+	select {
+	case lock <- struct{}{}:
+		defer func() { <-lock }()
+	case <-ctx.Done():
+		log.Printf("refresh: account %d waiting for refresh lock: %v", acc.ID, ctx.Err())
+		return "unknown"
+	}
 	if fresh, err := a.db.GetAccount(ctx, acc.ID); err == nil && fresh != nil {
 		acc = fresh
 	}
@@ -967,18 +997,32 @@ func (a *App) refreshLiveness(ctx context.Context, acc *store.WechatAccount) str
 		_ = a.db.SetAccountStatus(ctx, acc.ID, "unknown")
 		return "unknown"
 	}
+	creds := protocol.CredentialsFromMap(acc.Credentials)
+	// Re-check freshness under the lock: another path may have just renewed
+	// the credentials while we were waiting. Calling refresh again would burn
+	// an OAuth call and, because the endpoint refuses renewals spaced too
+	// closely, could be misread as a dead authorization.
+	if refreshDebounced(creds, time.Now(), a.cfg.KeepaliveAhead, refreshDebounce) {
+		return "alive"
+	}
 	// The refresh chain makes up to three upstream/OAuth calls; it must
 	// respect the same per-account pace as normal wxapp traffic.
 	if err := a.paceUpstream(ctx, acc.ID); err != nil {
 		log.Printf("refresh: account %d pacing refused: %v", acc.ID, err)
 		return "unknown"
 	}
-	creds := protocol.CredentialsFromMap(acc.Credentials)
 	result, err := a.qr.RefreshLoginBuffer(ctx, creds)
 	if err != nil {
 		log.Printf("refresh: account %d credential refresh failed (%T): %v", acc.ID, err, err)
 		// Only a server-side rejection means the credentials are really dead;
 		// transport failures leave the status unknown instead of expired.
+		//
+		// A "refresh too frequent" rejection is not distinguishable yet: the
+		// upstream code for it has not been measured, so RefreshRejectedError
+		// keeps classifying as ErrAuthRejected (except -109, which falls back
+		// to check_login). The 60s debounce above prevents our own concurrent
+		// paths from issuing the duplicate refresh that triggers it; revisit
+		// the classification only after capturing the real code.
 		status := "unknown"
 		if errors.Is(err, protocol.ErrAuthRejected) {
 			status = "expired"

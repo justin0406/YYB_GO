@@ -656,3 +656,164 @@ func TestSessionCookieSecureFollowsConfig(t *testing.T) {
 		t.Fatal("cookie must be Secure when CookieSecure is configured")
 	}
 }
+
+func TestRefreshLivenessReusesFreshCredentials(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	now := time.Now()
+	creds := map[string]any{
+		"openid":               "openid-debounce",
+		"accesstoken":          "tok",
+		"refreshtoken":         "rt",
+		"expires_at":           now.Add(time.Hour).Unix(),
+		"refresh_refreshed_at": now.Add(-10 * time.Second).Unix(),
+	}
+	acc, err := app.db.UpsertAccount(ctx, "openid-debounce", "buffer", nil, nil, nil, nil, creds, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	paceCalls := 0
+	app.paceFn = func(context.Context, int64) error {
+		paceCalls++
+		return fmt.Errorf("%w: should not pace a debounced refresh", protocol.ErrPacingRefused)
+	}
+	if status := app.refreshLiveness(ctx, acc); status != "alive" {
+		t.Fatalf("debounced refreshLiveness() = %q, want alive", status)
+	}
+	if paceCalls != 0 {
+		t.Fatalf("debounced refresh touched pacing %d times, want 0", paceCalls)
+	}
+
+	// A stale RefreshedAt is not debounced: it proceeds to pacing (refused
+	// locally here, so no network call is made).
+	creds["refresh_refreshed_at"] = now.Add(-5 * time.Minute).Unix()
+	acc, err = app.db.UpsertAccount(ctx, "openid-debounce", "buffer", nil, nil, nil, nil, creds, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() update error = %v", err)
+	}
+	if status := app.refreshLiveness(ctx, acc); status != "unknown" {
+		t.Fatalf("non-debounced refreshLiveness() = %q, want unknown on pacing refusal", status)
+	}
+	if paceCalls != 1 {
+		t.Fatalf("non-debounced refresh paced %d times, want 1", paceCalls)
+	}
+}
+
+func TestRefreshLivenessLockWaitHonorsContext(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	acc, err := app.db.UpsertAccount(ctx, "openid-lockctx", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	sem := app.refreshLockFor(acc.ID)
+	sem <- struct{}{} // simulate another refresh holding the account lock
+	defer func() { <-sem }()
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if status := app.refreshLiveness(canceled, acc); status != "unknown" {
+		t.Fatalf("refreshLiveness() while lock held = %q, want unknown", status)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("refreshLiveness() waited %v for a held lock despite canceled ctx", elapsed)
+	}
+}
+
+func TestRefreshAllSkipsExpiredUnlessForced(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	now := time.Now()
+	creds := map[string]any{
+		"openid":               "openid-expired-batch",
+		"accesstoken":          "tok",
+		"refreshtoken":         "rt",
+		"expires_at":           now.Add(time.Hour).Unix(),
+		"refresh_refreshed_at": now.Add(-5 * time.Minute).Unix(),
+	}
+	acc, err := app.db.UpsertAccount(ctx, "openid-expired-batch", "buffer", nil, nil, nil, nil, creds, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	if err := app.db.SetAccountStatus(ctx, acc.ID, "expired"); err != nil {
+		t.Fatalf("SetAccountStatus() error = %v", err)
+	}
+	paceCalls := 0
+	app.paceFn = func(context.Context, int64) error {
+		paceCalls++
+		return fmt.Errorf("%w: refused in test", protocol.ErrPacingRefused)
+	}
+	post := func(body string) []map[string]any {
+		req := httptest.NewRequest(http.MethodPost, "/accounts/refresh", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		app.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /accounts/refresh status = %d body=%s", rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Data []map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode refresh response: %v", err)
+		}
+		return env.Data
+	}
+
+	out := post("")
+	if len(out) != 1 || out[0]["status"] != "expired" {
+		t.Fatalf("batch refresh skipped/returned = %#v, want status expired", out)
+	}
+	if paceCalls != 0 {
+		t.Fatalf("default batch refresh touched expired account upstream (pace calls = %d)", paceCalls)
+	}
+
+	out = post(`{"force":true}`)
+	if len(out) != 1 || out[0]["status"] != "unknown" {
+		t.Fatalf("forced batch refresh = %#v, want upstream attempt status unknown", out)
+	}
+	if paceCalls != 1 {
+		t.Fatalf("forced batch refresh pace calls = %d, want 1", paceCalls)
+	}
+}
+
+func TestResyncAllReturnsPartialResults(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	first, err := app.db.UpsertAccount(ctx, "openid-r1", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	second, err := app.db.UpsertAccount(ctx, "openid-r2", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	app.resyncFn = func(ctx context.Context, acc *store.WechatAccount) (*store.WechatAccount, error) {
+		if acc.ID == second.ID {
+			return nil, errors.New("simulated resync failure")
+		}
+		return acc, nil
+	}
+	req := httptest.NewRequest(http.MethodPost, "/accounts/resync", nil)
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /accounts/resync status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Data struct {
+			Updated []store.AccountPublic `json:"updated"`
+			Errors  []resyncFailure       `json:"errors"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode resync response: %v", err)
+	}
+	if len(env.Data.Updated) != 1 || env.Data.Updated[0].ID != first.ID {
+		t.Fatalf("updated = %#v, want only account %d", env.Data.Updated, first.ID)
+	}
+	if len(env.Data.Errors) != 1 || env.Data.Errors[0].ID != second.ID || env.Data.Errors[0].Error == "" {
+		t.Fatalf("errors = %#v, want failure for account %d", env.Data.Errors, second.ID)
+	}
+}
