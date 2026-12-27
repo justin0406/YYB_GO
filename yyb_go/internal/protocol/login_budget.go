@@ -97,10 +97,47 @@ func (b *loginBudget) pruneLocked(now time.Time) {
 	}
 }
 
+// retryAfter reports how long until the account's sliding window frees one
+// OAuth call, or 0 when the budget is not exhausted.
+func (b *loginBudget) retryAfter(accountID int64) time.Duration {
+	if b == nil {
+		return 0
+	}
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cutoff := now.Add(-b.window)
+	uses := b.accounts[accountID]
+	active := 0
+	var oldest time.Time
+	for _, at := range uses {
+		if at.After(cutoff) {
+			if active == 0 {
+				oldest = at
+			}
+			active++
+		}
+	}
+	if active < b.limit {
+		return 0
+	}
+	wait := oldest.Add(b.window).Sub(now)
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
+
 // AllowLogin reports whether traffic may make the OAuth layer work for the
 // account (a fresh ManualAuth login or a forced credential refresh). A false
 // answer means the caller should fail the request with the error it already
 // has and must not touch the upstream again this window.
 func (p *Pool) AllowLogin(accountID int64) bool {
 	return p.budget.take(accountID)
+}
+
+// LoginBudgetRetryAfter reports how long until the account has login budget
+// again, or 0 when it is not exhausted.
+func (p *Pool) LoginBudgetRetryAfter(accountID int64) time.Duration {
+	return p.budget.retryAfter(accountID)
 }

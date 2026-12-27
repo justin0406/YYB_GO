@@ -861,25 +861,69 @@ func (a *App) callWXApp(w http.ResponseWriter, r *http.Request, requirePayload b
 	}
 	result, err := a.invokeWXApp(r.Context(), acc, body.AppID, body.Payload, call)
 	if err != nil {
-		var expired accountExpiredError
-		switch {
-		case errors.As(err, &expired):
-			writeError(w, http.StatusConflict, "account login_buffer expired (refresh failed); re-scan required")
-		case errors.Is(err, protocol.ErrCircuitOpen):
-			// Local refusal: upstream kept refusing this combination, so the
-			// request never left the service. Retry-After matches the longer
-			// of the two cooldowns.
-			w.Header().Set("Retry-After", "900")
-			writeError(w, http.StatusTooManyRequests, err.Error())
-		case errors.Is(err, protocol.ErrPacingRefused):
-			w.Header().Set("Retry-After", "3")
-			writeError(w, http.StatusTooManyRequests, err.Error())
-		default:
-			writeError(w, http.StatusBadGateway, "call failed: "+err.Error())
-		}
+		a.writeWXAppError(w, acc, body.AppID, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"openid": acc.OpenID, "result": result})
+}
+
+// writeWXAppError maps wxapp failures to HTTP status codes:
+//   - expired account                          → 409 (re-scan required)
+//   - circuit open / pacing refused / budget   → 429 + accurate Retry-After
+//   - caller cancelled / deadline exceeded     → 499 / 504
+//   - everything else (upstream, protocol...)  → 502
+func (a *App) writeWXAppError(w http.ResponseWriter, acc *store.WechatAccount, appID string, err error) {
+	var expired accountExpiredError
+	switch {
+	case errors.As(err, &expired):
+		writeError(w, http.StatusConflict, "account login_buffer expired (refresh failed); re-scan required")
+	case errors.Is(err, protocol.ErrCircuitOpen):
+		// Local refusal: upstream kept refusing this combination, so the
+		// request never left the service. Retry-After is the actual remaining
+		// cooldown (longer of the account and target layers).
+		var accountID int64
+		if acc != nil {
+			accountID = acc.ID
+		}
+		setRetryAfter(w, a.pool.CircuitRetryAfter(accountID, appID), 900)
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, protocol.ErrPacingRefused):
+		var paceErr *protocol.PacingRefusedError
+		if errors.As(err, &paceErr) {
+			setRetryAfter(w, paceErr.RetryAfter, int(protocol.DefaultPaceMaxWait.Seconds()))
+		} else {
+			setRetryAfter(w, 0, int(protocol.DefaultPaceMaxWait.Seconds()))
+		}
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, protocol.ErrLoginBudgetExhausted):
+		var accountID int64
+		if acc != nil {
+			accountID = acc.ID
+		}
+		setRetryAfter(w, a.pool.LoginBudgetRetryAfter(accountID), int(protocol.DefaultLoginWindow.Seconds()))
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, context.Canceled):
+		// Client went away (or server shutdown cancelled the request); 499 is
+		// the conventional non-standard status for that.
+		writeError(w, 499, "request canceled: "+err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "call timed out: "+err.Error())
+	default:
+		writeError(w, http.StatusBadGateway, "call failed: "+err.Error())
+	}
+}
+
+// setRetryAfter writes Retry-After as whole seconds rounded up. A zero or
+// negative duration falls back to fallback seconds.
+func setRetryAfter(w http.ResponseWriter, d time.Duration, fallback int) {
+	secs := fallback
+	if d > 0 {
+		secs = int(math.Ceil(d.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
 }
 
 // decodeOptionalJSON reads an optional JSON body under a hard size cap so an
@@ -1161,12 +1205,22 @@ func (a *App) paceUpstream(ctx context.Context, accountID int64) error {
 
 func (a *App) invokeGetCode(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any) (map[string]any, error) {
 	res, err := a.pool.GetCode(ctx, acc.LoginBuffer, appID, acc.ID, a.cfg.TCPProxy)
-	if err == nil {
-		if code, _ := res["code"].(string); code == "" {
-			log.Printf("getCode: empty code for account %d app %s", acc.ID, appID)
-		}
+	if err != nil {
+		return res, err
 	}
-	return res, err
+	return checkedCodeResult(res, acc.ID, appID)
+}
+
+// checkedCodeResult rejects an empty wx.login code: the upstream call
+// succeeded at the transport level but produced no usable code, and returning
+// 200 with an empty code would bypass callers' retry logic. Pool.GetCode has
+// already recorded the empty code against the circuit breaker.
+func checkedCodeResult(res map[string]any, accountID int64, appID string) (map[string]any, error) {
+	if code, _ := res["code"].(string); code == "" {
+		log.Printf("getCode: empty code for account %d app %s", accountID, appID)
+		return nil, fmt.Errorf("upstream returned empty code for account %d app %s", accountID, appID)
+	}
+	return res, nil
 }
 
 func (a *App) invokeGetPhoneNumber(ctx context.Context, acc *store.WechatAccount, appID string, _ map[string]any) (map[string]any, error) {

@@ -289,10 +289,10 @@ func wxappResponses(description string) map[string]any {
 		"200": jsonResponse(description, refSchema("WxappResponse")),
 		"409": jsonErrorResponse("账号授权已失效（login_buffer 刷新被拒），需要重新扫码。"),
 		"429": map[string]any{
-			"description": "本地流量控制拒绝：同账号请求排队过长（限速）或该 AppID 连续取码失败处于冷却（熔断）。请求未发往上游，账号状态未改变。",
+			"description": "本地流量控制拒绝：同账号请求排队过长（限速）、该 AppID 连续取码失败处于冷却（熔断）或登录预算耗尽。请求未发往上游，账号状态未改变。",
 			"headers": map[string]any{
 				"Retry-After": map[string]any{
-					"description": "建议退避的秒数。",
+					"description": "建议退避的秒数（按剩余冷却/排队等待/预算窗口计算的真实值）。",
 					"schema":      map[string]any{"type": "integer"},
 				},
 			},
@@ -303,6 +303,9 @@ func wxappResponses(description string) map[string]any {
 			},
 		},
 		"403": jsonErrorResponse("app_id 在服务端黑名单中（网站应用取码会打死授权）。"),
+		"499": jsonErrorResponse("请求被取消（通常是客户端已断开）。"),
+		"504": jsonErrorResponse("请求超时（上游调用或排队超出预算）。"),
+		"502": jsonErrorResponse("上游调用失败（含会话恢复后仍失败、空 code、协议响应解析失败）。"),
 	}
 	return responses
 }

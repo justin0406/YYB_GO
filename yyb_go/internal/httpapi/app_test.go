@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -846,5 +847,72 @@ func TestResyncAllReturnsPartialResults(t *testing.T) {
 	}
 	if len(env.Data.Errors) != 1 || env.Data.Errors[0].ID != second.ID || env.Data.Errors[0].Error == "" {
 		t.Fatalf("errors = %#v, want failure for account %d", env.Data.Errors, second.ID)
+	}
+}
+
+func TestWriteWXAppErrorMapping(t *testing.T) {
+	app := newTestApp(t, Config{})
+	ctx := context.Background()
+	acc, err := app.db.UpsertAccount(ctx, "openid-map", "buffer", nil, nil, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("UpsertAccount() error = %v", err)
+	}
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantRetry  string
+	}{
+		{"expired", accountExpiredError{openid: "x"}, http.StatusConflict, ""},
+		{"circuit", fmt.Errorf("%w: cooling", protocol.ErrCircuitOpen), http.StatusTooManyRequests, "900"},
+		{"pacing", &protocol.PacingRefusedError{AccountID: acc.ID, RetryAfter: 21 * time.Second}, http.StatusTooManyRequests, "21"},
+		{"budget", fmt.Errorf("%w: budget", protocol.ErrLoginBudgetExhausted), http.StatusTooManyRequests, "600"},
+		{"canceled", fmt.Errorf("wrapped: %w", context.Canceled), 499, ""},
+		{"deadline", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, ""},
+		{"other", errors.New("upstream broke"), http.StatusBadGateway, ""},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		app.writeWXAppError(rec, acc, "wxapp", tc.err)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("%s: status = %d, want %d", tc.name, rec.Code, tc.wantStatus)
+		}
+		if got := rec.Header().Get("Retry-After"); got != tc.wantRetry {
+			t.Fatalf("%s: Retry-After = %q, want %q", tc.name, got, tc.wantRetry)
+		}
+		var env struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("%s: decode error envelope: %v", tc.name, err)
+		}
+		if env.Code != tc.wantStatus || env.Msg == "" {
+			t.Fatalf("%s: envelope = %#v", tc.name, env)
+		}
+	}
+
+	// Exhausted login budget reports the real remaining window, not a constant.
+	for i := 0; i < protocol.DefaultLoginBudget; i++ {
+		app.pool.AllowLogin(acc.ID)
+	}
+	rec := httptest.NewRecorder()
+	app.writeWXAppError(rec, acc, "wxapp", fmt.Errorf("%w: budget", protocol.ErrLoginBudgetExhausted))
+	secs, convErr := strconv.Atoi(rec.Header().Get("Retry-After"))
+	if convErr != nil || secs < 590 || secs > 600 {
+		t.Fatalf("exhausted budget Retry-After = %q, want remaining window near 600s", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestCheckedCodeResultRejectsEmptyCode(t *testing.T) {
+	if res, err := checkedCodeResult(map[string]any{"code": ""}, 7, "wxapp"); err == nil || res != nil {
+		t.Fatalf("empty code = (%v, %v), want error", res, err)
+	}
+	if res, err := checkedCodeResult(map[string]any{}, 7, "wxapp"); err == nil || res != nil {
+		t.Fatalf("missing code = (%v, %v), want error", res, err)
+	}
+	ok, err := checkedCodeResult(map[string]any{"code": "abc"}, 7, "wxapp")
+	if err != nil || ok["code"] != "abc" {
+		t.Fatalf("non-empty code = (%v, %v), want success", ok, err)
 	}
 }
